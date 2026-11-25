@@ -646,10 +646,20 @@ pub fn factor_breakdown(quote: &Quote) -> FactorBreakdown {
                 factors.kbar_body_bps =
                     checked_bps(price - open, open);
                 factors.kbar_range_bps = checked_bps(range, open);
+                // A wick is what is left outside the body, so it is measured
+                // from the body's edge, not from the open: `high - open` counts
+                // the body as shadow on any up day. On a trend day that opened
+                // at the low and closed at the high it reported a full-range
+                // upper wick (~10 000 bps), which tripped the 150 bps
+                // "long upper shadow" rejection and blocked the strongest day
+                // of the session. `KBars::from_bar` already does this
+                // correctly; the live path had drifted from it.
+                let body_top = open.max(price);
+                let body_bottom = open.min(price);
                 factors.kbar_lower_wick_bps =
-                    checked_bps(open - low, open);
+                    checked_bps((body_bottom - low).max(0), open);
                 factors.kbar_upper_wick_bps =
-                    checked_bps(high - open, open);
+                    checked_bps((high - body_top).max(0), open);
                 factors.kbar_shift_bps = checked_bps(2 * price - high - low, open);
             }
         } else {

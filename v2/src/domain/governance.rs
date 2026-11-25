@@ -78,7 +78,8 @@ pub struct Evidence {
     /// Forward shadow days actually observed. Not backtest days.
     pub shadow_days: i64,
     /// RankIC of the candidate's signal against forward returns, in bps.
-    pub rank_ic_bps: i64,
+    /// `None` when the factor showed no variance, i.e. IC was never measurable.
+    pub rank_ic_bps: Option<i64>,
     /// IR, or `None` when fewer than two periods were measured.
     pub ir_bps: Option<i64>,
     /// Whether any of the window overlapped parameters already tuned on it.
@@ -114,8 +115,14 @@ pub struct Verdict {
 pub struct Shortfall {
     pub gate: &'static str,
     pub required: i64,
+    /// The measured value, or `UNMEASURED` when the gate could not be
+    /// evaluated at all. Reporting `0` there would read as a measurement of
+    /// zero and put a fabricated number in an audit table.
     pub actual: i64,
 }
+
+/// Sentinel for `Shortfall::actual` when nothing was measured.
+pub const UNMEASURED: i64 = i64::MIN;
 
 /// Decide whether a candidate may move, and say why.
 ///
@@ -162,16 +169,26 @@ pub fn review(
 
     // Promotion requires a signal that actually sorts.
     if to == CandidateState::Active {
-        if evidence.rank_ic_bps < MIN_RANK_IC_BPS {
-            reasons.push(format!(
-                "rank IC {} bps < required {}",
-                evidence.rank_ic_bps, MIN_RANK_IC_BPS
-            ));
-            shortfalls.push(Shortfall {
-                gate: "rank_ic_bps",
-                required: MIN_RANK_IC_BPS,
-                actual: evidence.rank_ic_bps,
-            });
+        match evidence.rank_ic_bps {
+            Some(ic) if ic >= MIN_RANK_IC_BPS => {}
+            Some(ic) => {
+                reasons.push(format!("rank IC {ic} bps < required {MIN_RANK_IC_BPS}"));
+                shortfalls.push(Shortfall {
+                    gate: "rank_ic_bps",
+                    required: MIN_RANK_IC_BPS,
+                    actual: ic,
+                });
+            }
+            None => {
+                // A constant factor has no measurable IC; that is a refusal,
+                // not a zero that might still clear a gate.
+                reasons.push("rank IC undefined: the factor had no variance".into());
+                shortfalls.push(Shortfall {
+                    gate: "rank_ic_bps",
+                    required: MIN_RANK_IC_BPS,
+                    actual: 0,
+                });
+            }
         }
         match evidence.ir_bps {
             Some(ir) if ir >= MIN_IR_BPS => {}
@@ -189,7 +206,7 @@ pub fn review(
                 shortfalls.push(Shortfall {
                     gate: "ir_bps",
                     required: MIN_IR_BPS,
-                    actual: 0,
+                    actual: UNMEASURED,
                 });
             }
         }
@@ -226,7 +243,7 @@ mod tests {
     fn good() -> Evidence {
         Evidence {
             shadow_days: 40,
-            rank_ic_bps: 500,
+            rank_ic_bps: Some(500),
             ir_bps: Some(600),
             tuned_on_same_window: false,
             ran_clean: true,
@@ -292,7 +309,7 @@ mod tests {
     #[test]
     fn promotion_refuses_a_weak_signal_and_says_how_far_off_it_is() {
         let weak = Evidence {
-            rank_ic_bps: 50,
+            rank_ic_bps: Some(50),
             ..good()
         };
         let verdict = review(Eligible, Active, &weak).unwrap();

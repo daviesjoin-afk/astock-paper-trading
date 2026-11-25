@@ -2018,6 +2018,7 @@ fn swap_margin_bps(slot: Slot) -> i64 {
 fn swap_out_candidate(
     book: &SlotBook,
     challenger: &DecisionSignal,
+    advice: &AiApplication,
     quote_by_symbol: &BTreeMap<&str, &Quote>,
     marks: &BTreeMap<String, i64>,
     margin_bps: i64,
@@ -2043,7 +2044,11 @@ fn swap_out_candidate(
         if !quote.can_sell() || marks.get(position.symbol.as_str()).is_none() {
             continue;
         }
-        let held = evaluate_quote(Some(quote), challenger.slot, None, &position.symbol);
+        // The challenger's score already carries the AI's bias, tilt and its
+        // per-symbol delta. Scoring the incumbent without them added up to 40
+        // points to one side of the comparison, so with the 20-point steady
+        // margin a challenger scoring 40 points worse could displace a holding.
+        let held = evaluate_quote(Some(quote), challenger.slot, Some(advice), &position.symbol);
         if challenger.score - held.score <= margin_bps.max(0) {
             continue;
         }
@@ -2242,6 +2247,7 @@ fn execute_signals(
             match swap_out_candidate(
                 &books[index],
                 signal,
+                ai,
                 quote_by_symbol,
                 marks,
                 swap_margin_bps(signal.slot),

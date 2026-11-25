@@ -2266,3 +2266,39 @@ fn deep_advice_cannot_exceed_the_slot_single_name_ceiling() {
     assert!(spent * 10_000 / equity <= 1_600,
             "spent {spent} of {equity} exceeded the 15% single-name ceiling");
 }
+
+#[test]
+fn a_trend_day_has_no_upper_wick() {
+    // Opened at the low and closed at the high, so there is no shadow at all.
+    // `high - open` used to report the whole range as an upper wick (~10 000
+    // bps), which tripped the 150 bps "long upper shadow" rejection and blocked
+    // the strongest-shaped day of the session from ever being bought.
+    use super::decision::factor_breakdown;
+    let mut quote = strong_quote("600000.SH");
+    quote.price_cents = 1_100;
+    quote.open_cents = Some(1_000);
+    quote.high_cents = Some(1_100);
+    quote.low_cents = Some(1_000);
+    quote.prev_close_cents = 1_000;
+    let factors = factor_breakdown(&quote);
+    assert_eq!(factors.kbar_upper_wick_bps, Some(0),
+               "a close at the high leaves no upper shadow");
+    assert_eq!(factors.kbar_lower_wick_bps, Some(0),
+               "an open at the low leaves no lower shadow");
+}
+
+#[test]
+fn an_upper_wick_is_measured_from_the_body_top() {
+    // open 1000, high 1100, close 1040: the body top is 1040, so the shadow is
+    // 60 bps of the open, not the 1000 bps the old formula reported.
+    use super::decision::factor_breakdown;
+    let mut quote = strong_quote("600000.SH");
+    quote.price_cents = 1_040;
+    quote.open_cents = Some(1_000);
+    quote.high_cents = Some(1_100);
+    quote.low_cents = Some(1_000);
+    quote.prev_close_cents = 1_000;
+    let factors = factor_breakdown(&quote);
+    assert_eq!(factors.kbar_upper_wick_bps, Some(600));
+    assert_eq!(factors.kbar_lower_wick_bps, Some(0));
+}

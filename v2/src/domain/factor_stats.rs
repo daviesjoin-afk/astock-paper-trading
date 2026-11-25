@@ -28,9 +28,16 @@ pub struct Observation {
 pub struct FactorStats {
     pub samples: usize,
     /// Pearson correlation on ranks, in bps (−10,000..10,000).
-    pub rank_ic_bps: i64,
-    /// Mean factor value minus mean forward return correlation, in bps.
-    pub ic_bps: i64,
+    ///
+    /// `None` when the factor has no variance across the cross-section: a
+    /// constant factor cannot correlate with anything, and reporting 0 would
+    /// claim it was measured and found uncorrelated. `pearson_bps` already
+    /// distinguishes the two; the caller used to throw that away with
+    /// `unwrap_or(0)`, which let a constant factor pass any `>= 0` gate.
+    pub rank_ic_bps: Option<i64>,
+    /// Linear correlation of factor value against forward return, in bps.
+    /// `None` for the same reason as `rank_ic_bps`.
+    pub ic_bps: Option<i64>,
     /// Mean IC divided by its standard deviation across periods, in bps.
     /// `None` when fewer than two periods were measured.
     pub ir_bps: Option<i64>,
@@ -117,13 +124,21 @@ pub fn evaluate(
 
     let ranks = average_ranks(&factors);
     let forward_ranks = average_ranks(&forwards);
-    let rank_ic = pearson_bps(&ranks, &forward_ranks).unwrap_or(0);
+    let rank_ic = pearson_bps(&ranks, &forward_ranks);
 
     let factor_values: Vec<f64> = factors.iter().map(|v| *v as f64).collect();
     let forward_values: Vec<f64> = forwards.iter().map(|v| *v as f64).collect();
-    let ic = pearson_bps(&factor_values, &forward_values).unwrap_or(0);
+    let ic = pearson_bps(&factor_values, &forward_values);
 
     // IR needs at least two periods, otherwise "stability" is undefined.
+    //
+    // `mean/sd` is dimensionless and lands in 0..5 for any realistic IC series,
+    // but the governance gate `MIN_IR_BPS` is 300 -- it could never be cleared,
+    // so the gate refused every candidate regardless of how good the factor
+    // was. Scaling into the same unit as the IC itself (bps of IC per bps of
+    // IC volatility) makes 300 mean what it reads as: an IC three times its own
+    // spread. The divisor is the sample SD (`n-1`), matching the documented
+    // "sample" convention and the bootstrap bias of a short series.
     let ir_bps = if period_ics.len() >= 2 {
         let count = period_ics.len() as f64;
         let mean = period_ics.iter().map(|v| *v as f64).sum::<f64>() / count;
@@ -134,11 +149,11 @@ pub fn evaluate(
                 delta * delta
             })
             .sum::<f64>()
-            / count;
+            / (count - 1.0);
         if variance <= 0.0 {
             None
         } else {
-            Some((mean / variance.sqrt()).round() as i64)
+            Some((mean / variance.sqrt() * 10_000.0).round() as i64)
         }
     } else {
         None
@@ -209,8 +224,8 @@ mod tests {
             .collect();
         let (stats, spread) = evaluate(&observations, &[]).unwrap();
         assert_eq!(stats.samples, 10);
-        assert_eq!(stats.rank_ic_bps, 10_000, "monotone pairs must rank-correlate at 1.0");
-        assert_eq!(stats.ic_bps, 10_000);
+        assert_eq!(stats.rank_ic_bps, Some(10_000), "monotone pairs must rank-correlate at 1.0");
+        assert_eq!(stats.ic_bps, Some(10_000));
         assert!(spread.spread_bps.unwrap() > 0, "top quintile must beat the bottom");
     }
 
@@ -220,20 +235,22 @@ mod tests {
             .map(|index| observation(index * 100, 500 - index * 50))
             .collect();
         let (stats, spread) = evaluate(&observations, &[]).unwrap();
-        assert_eq!(stats.rank_ic_bps, -10_000);
+        assert_eq!(stats.rank_ic_bps, Some(-10_000));
         assert!(spread.spread_bps.unwrap() < 0);
     }
 
     #[test]
     fn a_constant_factor_is_not_reported_as_informative() {
-        // No variance means no information. Returning 0 IC is correct; the
-        // danger would be a non-None IR or a spread implying it was measured.
+        // No variance means no information *and no measurement*: `None`, not
+        // 0. A zero would let a constant factor pass any `>= 0` gate, and be
+        // indistinguishable from a factor that was measured and found useless.
         let observations: Vec<_> = (0..10)
             .map(|index| observation(500, index * 10))
             .collect();
         let (stats, _) = evaluate(&observations, &[]).unwrap();
-        assert_eq!(stats.rank_ic_bps, 0);
-        assert_eq!(stats.ic_bps, 0);
+        assert_eq!(stats.rank_ic_bps, None);
+        assert_eq!(stats.ic_bps, None);
+        assert_eq!(stats.ir_bps, None);
     }
 
     #[test]
@@ -242,7 +259,8 @@ mod tests {
         // A rank scheme that broke ties by index would invent a correlation.
         let forward: Vec<_> = (0..10).map(|i| observation(100, i * 10)).collect();
         let (stats_a, _) = evaluate(&forward, &[]).unwrap();
-        assert_eq!(stats_a.rank_ic_bps, 0, "ties must not correlate with position");
+        assert_eq!(stats_a.rank_ic_bps, None,
+                   "a constant factor has no measurable correlation");
 
         // Reversing the input must not change the answer.
         let mut reversed = forward.clone();

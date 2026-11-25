@@ -292,6 +292,14 @@ fn mean(values: &[i64]) -> i64 {
     values.iter().copied().sum::<i64>() / values.len() as i64
 }
 
+/// Sample standard deviation (divisor `n-1`), matching the variant's own docs.
+///
+/// The divisor was `n`, so a 5-bar window reported 0.894 of the sample value
+/// and a 20-bar window 0.974: any threshold calibrated on "sample sigma" was
+/// applied to a number that was systematically too small, admitting more names
+/// than intended. The square root rounds half away from zero rather than
+/// truncating, so it agrees with `kbars::scale_bps` instead of always biasing
+/// low.
 fn std_dev(values: &[i64]) -> i64 {
     if values.len() < 2 {
         return 0;
@@ -304,8 +312,9 @@ fn std_dev(values: &[i64]) -> i64 {
             delta * delta
         })
         .sum::<i128>()
-        / values.len() as i128;
-    (variance as f64).sqrt() as i64
+        / (values.len() as i128 - 1);
+    let root = (variance as f64).sqrt();
+    root.round() as i64
 }
 
 #[cfg(test)]
