@@ -142,6 +142,36 @@ fn an_ai_sell_of_an_unheld_name_is_recorded_and_cannot_trade() {
 }
 
 #[test]
+fn a_fresh_account_never_inherits_an_orphan_position_or_history() {
+    let mut db = store();
+    buy(&mut db, "r-orphan", "2026-11-20", "600000.SH");
+    // Reproduce the partial reset seen on the live host: the account and its
+    // round/trade rows are gone but the `position` table still holds the old
+    // book. A later round could then sell shares the new account never bought
+    // and credit cash for them.
+    db.conn.execute_batch(
+        "DELETE FROM account; DELETE FROM slot_book; DELETE FROM round; DELETE FROM trade;",
+    ).unwrap();
+    db.create_account(&CreateAccountRequest {
+        initial_cash_cents: CASH,
+        created_at: Some("2026-11-20T10:00:00+08:00".into()),
+    }).unwrap();
+    let view = db.account_view().unwrap();
+    assert!(view.positions.is_empty(),
+            "orphan positions must not survive a fresh account");
+    assert_eq!(view.cash_cents, CASH);
+    assert!(db.trades().unwrap().is_empty(),
+            "the previous account's trades must not bleed into the new ledger");
+    assert!(db.rounds().unwrap().is_empty());
+    let outcome = db.run_round(&request(
+        "r-after-reset", "2026-11-20T10:01:00+08:00",
+        vec![quote("600000.SH", 900, 1000)])).unwrap();
+    assert!(outcome.trades.iter()
+        .all(|trade| !(trade.symbol == "600000.SH" && trade.side == "sell")),
+        "a name the new account never bought cannot be sold");
+}
+
+#[test]
 fn the_account_read_carries_the_newest_round_it_describes() {
     let mut db = store();
     assert_eq!(db.account_view().unwrap().as_of_round_id, None);
@@ -854,19 +884,22 @@ fn an_old_quote_snapshot_table_is_migrated_without_inventing_old_names() {
         old.conn
             .execute_batch("ALTER TABLE quote_snapshot DROP COLUMN name;")
             .unwrap();
-        old.conn.execute(
-            "INSERT INTO quote_snapshot(round_id, symbol, price_cents, prev_close_cents, \
-             quote_time, fetched_at) VALUES('r-old','600000.SH',1000,990, \
-             '2026-11-20T09:31:00+08:00','2026-11-20T09:31:00+08:00')",
-            [],
-        ).unwrap();
     }
-    // Reopening the old file adds the column once and preserves the old row.
+    // Reopening the old file adds the column once. `create_account` clears
+    // orphan ledger rows, so the legacy quote is seeded afterwards; it still
+    // proves the migration left old data with a NULL name rather than inventing
+    // one from the symbol.
     let mut migrated = IntradayStore::open(&path).unwrap();
     migrated.create_account(&CreateAccountRequest {
         initial_cash_cents: CASH,
         created_at: Some("2026-11-20T09:30:00+08:00".into()),
     }).unwrap();
+    migrated.conn.execute(
+        "INSERT INTO quote_snapshot(round_id, symbol, price_cents, prev_close_cents, \
+         quote_time, fetched_at) VALUES('r-old','600000.SH',1000,990, \
+         '2026-11-20T09:31:00+08:00','2026-11-20T09:31:00+08:00')",
+        [],
+    ).unwrap();
     let old_name: Option<String> = migrated.conn.query_row(
         "SELECT name FROM quote_snapshot WHERE round_id='r-old'",
         [], |row| row.get(0)).unwrap();
@@ -1611,6 +1644,13 @@ fn the_intraday_connection_keeps_its_throughput_settings() {
         .pragma_query_value(None, "wal_autocheckpoint", |row| row.get(0))
         .unwrap();
     assert_eq!(checkpoint, 4_000, "bounded WAL, not the 1000-page default");
+
+    let journal_limit: i64 = store
+        .conn
+        .pragma_query_value(None, "journal_size_limit", |row| row.get(0))
+        .unwrap();
+    assert_eq!(journal_limit, 64 * 1024 * 1024,
+               "the -wal file shrinks back after a checkpoint instead of keeping its peak");
 }
 
 // ---- decision row size (archive budget) ----------------------------------

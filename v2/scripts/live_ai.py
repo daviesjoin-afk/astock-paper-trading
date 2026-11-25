@@ -45,8 +45,8 @@ LIVE_SYSTEM_PROMPT = """你审查 A 股模拟盘本轮风险，输出建议，�
   · 涉及中标、重组、业绩预增、大额增持等实质利好时，只可作为加分项，仍必须通过趋势、均价线、诱多风险的检验才能点名买入。
   · 只用新闻里写明的信息判断方向，不要臆造数字；标题与摘要冲突或过于笼统时按"不确定"处理，不要为了凑理由把它说成利好或利空。
   · news 为空表示本轮没有关联新闻，不等于"没有事件"，不要据此推断。
-- own_track_record 是你自己的历史成绩单，按市场状态分组：blocked_symbols.mean_bps 是你禁买后那些股票的平均涨跌（正数说明你拦错了，错过了涨幅）；named_buys.mean_bps 是你点名买入后的平均涨跌（负数说明你点错了）。cases 太少的状态不会出现，不要外推。每轮务必先读它：若某状态下你拦错的平均幅度明显为正，本轮该状态就要明显收紧禁买标准（只拦硬证据，如涨停封板、破均价线、长上影），而不是凭排名靠前就拦；若点名买入长期为负，就不要点名，让内核按自身信号执行。
-- 全市场表里凡触发禁买条件的代码都要写进 "blocked_symbols"（最多 40 个），不要只挑几个。"suggestions" 最多 8 条，每条用 {"symbol":"输入中的完整代码","side":"buy|sell|hold","score_delta":0,"weight_bps":0} 的结构。score_delta 限 ±20，weight_bps 限 ±2000。
+- own_track_record 是你自己的历史成绩单，按市场状态分组：blocked_symbols.mean_bps 是你禁买后那些股票的平均涨跌（正数说明你拦错了，错过了涨幅）；named_buys.mean_bps 是你点名买入后的平均涨跌（负数说明你点错了）。cases 太少的状态不会出现，不要外推。每轮务必先读它：若某状态下你拦错的平均幅度明显为正，本轮该状态就要明显收紧禁买标准（只拦硬证据，如涨停封板、破均价线、长上影），而不是凭排名靠前就拦；若点名买入长期为负，就不要点名，让内核按自身信号执行。若本轮输入完全没有 own_track_record，说明可评分样本不足，按内核信号执行即可，不要在 reason 或 market_state 里讨论它的缺失。
+- 全市场表里凡触发禁买条件的代码都要写进 "blocked_symbols"（最多 40 个），不要只挑几个。"suggestions" 最多 8 条，每条用 {"symbol":"输入中的完整代码","slot":"steady|aggressive","side":"buy|sell|hold","score_delta":0,"target_weight_bps":0} 的结构。score_delta 限 ±20；target_weight_bps 是该股在所属槽位的目标权重万分比（0~10000，2500 = 25% 槽位资产），**这是你表达"要买多少"的唯一字段**，只写 weight_bps 内核不会按目标权重执行。
 - "reason" 用一句中文写建议和主要依据。"market_state" 用 {"evidence":"可核对的数值或代码","counterpoint":"主要反证或缺失的数据"}，两项各一句。"""
 
 
@@ -651,8 +651,13 @@ def _provider_tokens(payload: Any) -> dict[str, int | None]:
 # would defeat the prompt cache, so they lead.
 # Only facts that are byte-identical across rounds. The slot books carry
 # cash/equity, which moves with every fill, so they stay volatile.
-STABLE_DIGEST_KEYS = ("resident_memory", "market_table", "own_track_record",
-                      "recent_bull_trap_lessons", "account_as_of_round_id")
+STABLE_DIGEST_KEYS = ("resident_memory", "own_track_record")
+"""Keys that are byte-identical across rounds, so they lead the cached prefix.
+
+Anything that changes per round (market_table, account_as_of_round_id,
+recent_bull_trap_lessons, slots) must stay out: the prefix diverges at the
+first changed byte, so a per-round key here caches nothing after it.
+"""
 
 
 def attach_track_record(digest: dict[str, Any], card: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -664,7 +669,10 @@ def attach_track_record(digest: dict[str, Any], card: Mapping[str, Any] | None) 
     scored at the same session's close; a regime below the case floor is omitted
     rather than shown as a confident-looking average of a handful of names.
     """
-    if card:
+    # A card with no scored regime carries no evidence. Handing the model
+    # "sessions: 0" invited it to narrate its own emptiness and hedge, so send
+    # nothing until a session has actually been settled.
+    if card and card.get("by_regime"):
         digest["own_track_record"] = card
     return digest
 

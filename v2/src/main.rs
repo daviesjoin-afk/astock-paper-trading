@@ -455,12 +455,25 @@ async fn test_ai_settings(
     Json(req): Json<TestAiRequest>,
 ) -> ApiResult {
     let current = state.settings.lock().await.clone();
+    let stored_base = current.ai_base_url.trim().trim_end_matches('/').to_string();
     let base = req.ai_base_url.unwrap_or(current.ai_base_url);
     let model = req.ai_model.unwrap_or(current.ai_model);
     let timeout = req.ai_timeout_secs.unwrap_or(current.ai_timeout_secs);
-    let key = match req.ai_api_key {
-        Some(k) if !k.trim().is_empty() && !k.contains("****") => k,
-        _ => current.ai_api_key,
+    let supplied_key = req
+        .ai_api_key
+        .filter(|k| !k.trim().is_empty() && !k.contains("****"));
+    // The stored key is only ever sent to the stored endpoint. Testing a new
+    // URL with the saved key would hand that key to whoever the URL names.
+    let same_endpoint = base.trim().trim_end_matches('/') == stored_base;
+    let key = match supplied_key {
+        Some(k) => k,
+        None if same_endpoint => current.ai_api_key,
+        None => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "ai_api_key_required_for_new_base_url" })),
+            ))
+        }
     };
     let result = tokio::task::spawn_blocking(move || test_ai_connection(&base, &key, &model, timeout))
         .await
@@ -1265,9 +1278,21 @@ async fn live_round(
     }))
 }
 
-async fn live_rounds(State(state): State<LiveAppState>) -> LiveApiResult {
+#[derive(Deserialize)]
+struct LiveRoundsQuery {
+    /// Newest N rounds. Absent keeps the console's fixed window; monitors that
+    /// only need the latest round pass a small value instead of pulling ~300 KB.
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn live_rounds(
+    State(state): State<LiveAppState>,
+    Query(query): Query<LiveRoundsQuery>,
+) -> LiveApiResult {
     let db = state.reader.lock().await;
-    live_response(db.rounds().map_err(live_api_error)?)
+    let limit = query.limit.unwrap_or(astock_v2::intraday::store::ROUND_LIST_LIMIT);
+    live_response(db.rounds_limited(limit).map_err(live_api_error)?)
 }
 
 #[derive(Deserialize)]

@@ -291,15 +291,15 @@ pub fn call_ai_live_advice(
     // serialised with the stable half first. Sending the kernel's own object
     // order put minute-by-minute fields at the front; the measured hit rate was
     // 0.2% versus 99.9% once stable structure led.
-    // Only facts that are byte-identical across rounds belong here. The slot
-    // books carry cash/equity, which changes with every fill, so they stay in
-    // the volatile tail: caching them would break the prefix on every trade.
-    // `own_track_record` is measured once per session, so it belongs with the
-    // stable structure rather than in the volatile tail.
-    const STABLE_KEYS: [&str; 5] = [
-        "resident_memory", "market_table", "own_track_record",
-        "recent_bull_trap_lessons", "account_as_of_round_id",
-    ];
+    // Only facts that are byte-identical across rounds belong here. A key that
+    // changes every round breaks the prefix at its first byte, so everything
+    // after it is billed as a miss: with `market_table` (live prices),
+    // `account_as_of_round_id` (advances every round) and
+    // `recent_bull_trap_lessons` (live P&L text) in this list, the measured hit
+    // rate was 1 280 out of 166 000 prompt tokens. The slot books carry
+    // cash/equity, which changes with every fill, so they stay volatile too.
+    // `own_track_record` is re-measured once per session.
+    const STABLE_KEYS: [&str; 2] = ["resident_memory", "own_track_record"];
     let mut stable = serde_json::Map::new();
     let mut volatile = serde_json::Map::new();
     if let Some(fields) = context_snapshot.as_object() {
@@ -606,20 +606,22 @@ mod tests {
             "quote_time": stamp,
             "sample_count": 5_219,
             "market_sentiment": {"score": 12},
-            "market_table": {"cols": ["symbol"], "rows": [["600000.SH", 100]]},
+            "resident_memory": {"facts": ["不要点名买入"]},
+            "own_track_record": {"sessions": 7},
+            // Per-round state: if any of these landed in `stable` the cached
+            // prefix would end here on every call.
+            "market_table": {"cols": ["symbol"], "rows": [["600000.SH", equity]]},
             "slots": [{"slot": "steady", "cash_cents": equity}],
             "held_positions": [],
-            "account_as_of_round_id": "2026-11-23-130009",
-            "recent_bull_trap_lessons": [],
+            "account_as_of_round_id": stamp,
+            "recent_bull_trap_lessons": [{"symbol": "600000.SH", "pnl": equity}],
             "change_distribution": {"up": 1, "down": 2, "flat": 0},
         });
         let split = |value: &Value| {
             let mut stable = serde_json::Map::new();
             let mut volatile = serde_json::Map::new();
             for (key, item) in value.as_object().unwrap() {
-                if ["resident_memory", "market_table", "own_track_record",
-                    "recent_bull_trap_lessons", "account_as_of_round_id"]
-                    .contains(&key.as_str()) {
+                if ["resident_memory", "own_track_record"].contains(&key.as_str()) {
                     stable.insert(key.clone(), item.clone());
                 } else {
                     volatile.insert(key.clone(), item.clone());
@@ -632,7 +634,12 @@ mod tests {
         assert_ne!(first, second, "the volatile tail must still change");
         assert_eq!(s1, s2, "the stable block must be byte-identical");
         assert!(first.contains("\"stable\":"), "{first}");
-        assert!(!serde_json::to_string(&s1).unwrap().contains("quote_time"));
+        let stable_text = serde_json::to_string(&s1).unwrap();
+        for per_round in ["quote_time", "market_table", "account_as_of_round_id",
+                          "recent_bull_trap_lessons", "slots"] {
+            assert!(!stable_text.contains(per_round),
+                    "{per_round} changes every round and must stay volatile");
+        }
     }
 
     #[test]

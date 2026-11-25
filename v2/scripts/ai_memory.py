@@ -107,7 +107,11 @@ def _close_of(db: sqlite3.Connection, day: str
     stamp = _parse_stamp(row["finished_at"])
     if stamp is None:
         return "close_time_unparseable"
-    if stamp.timetz().replace(tzinfo=None) < SESSION_CLOSE:
+    # ``round.finished_at`` is written in UTC, while the close is a Shanghai
+    # wall clock. Comparing the stored 06:57+00:00 against 14:50 without
+    # converting skipped every session on record, so the observer spent a week
+    # being told it had no history at all.
+    if stamp.astimezone(SHANGHAI).timetz().replace(tzinfo=None) < SESSION_CLOSE:
         return "session_not_closed"
     marks = _round_marks(db, row["round_id"])
     if not marks:

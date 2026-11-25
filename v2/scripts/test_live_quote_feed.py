@@ -58,27 +58,54 @@ class FakeClient:
 class VolumeRecoveryTests(unittest.TestCase):
     """The upstream snapshot has amount and turnover but no share count."""
 
-    # Published facts for one real session: price 10.80, 337.32亿元 traded,
-    # 0.09% turnover, 3,597.03亿元 free float.
+    # Shaped like one session: price 10.80, 0.98% turnover (the measured market
+    # median), 3,597.03亿元 free float, and the traded value that those three
+    # facts imply (35.25亿元) so the recovered VWAP lands on the live price.
     ROW = {"price": 10.80, "last_close": 10.62, "open": 10.80, "high": 10.83,
-           "low": 10.64, "amount_wan": 33_732.0, "turnover_pct": 0.09,
+           "low": 10.64, "amount_wan": 352_508.94, "turnover_pct": 0.98,
            "float_mcap_yi": 3_597.03}
 
     def test_turnover_and_free_float_recover_volume(self):
         quote = feed.quote_from_snapshot("600000.SH", self.ROW)
         free_float_shares = 3_597.03e8 / 10.80
-        assert quote["volume"] == round(0.0009 * free_float_shares)
+        self.assertEqual(quote["volume"], round(0.0098 * free_float_shares))
         implied = quote["amount_cents"] / quote["volume"] / 100
-        # 0.09% is rounded to two decimals upstream, so the recovered VWAP for a
-        # slow-turning blue chip is only good to roughly a percent. That is the
-        # honest precision of the published fact, not a modelling error.
-        assert abs(implied / 10.80 - 1) < 0.05, "recovered turnover price is near spot"
+        self.assertLess(abs(implied / 10.80 - 1), 0.05,
+                        "recovered turnover price is near spot")
+
+    def test_two_decimal_turnover_too_coarse_for_a_quiet_name_is_refused(self):
+        """0.09% carries ±5.6% of relative error, which reads as a VWAP break.
+
+        The prompt treats "price below the intraday VWAP" as a 120 bps signal;
+        a share count whose own rounding error dwarfs that cannot support it.
+        """
+        quiet = {**self.ROW, "turnover_pct": 0.09, "amount_wan": 337_320.0}
+        self.assertNotIn("volume", feed.quote_from_snapshot("600000.SH", quiet))
+
+    def test_recovery_is_kept_only_while_its_error_stays_below_the_signal(self):
+        """0.84% is the last turn that the 60 bps bound admits.
+
+        Below it, half a tick of the two-decimal turnover already carries more
+        error than the 120 bps "below the VWAP" rule can tolerate, so the share
+        count -- and with it the VWAP -- stays an acknowledged gap.
+        """
+        for turnover, kept in ((0.42, False), (0.83, False),
+                               (0.84, True), (0.98, True), (3.43, True)):
+            row = {**self.ROW, "turnover_pct": turnover,
+                   "amount_wan": self.ROW["amount_wan"] * turnover / 0.98}
+            quote = feed.quote_from_snapshot("600000.SH", row)
+            self.assertEqual("volume" in quote, kept,
+                             f"turnover {turnover}% precision cannot support "
+                             f"a {feed.VWAP_MAX_RECOVERY_BPS} bps recovery")
+            if kept:
+                self.assertLessEqual(0.005 / turnover * 10_000,
+                                     feed.VWAP_MAX_RECOVERY_BPS, turnover)
 
     def test_an_implausible_turnover_price_leaves_volume_unknown(self):
         for broken in ({"turnover_pct": None}, {"float_mcap_yi": None},
                        {"amount_wan": 1.0}, {"float_mcap_yi": 1.0}):
             quote = feed.quote_from_snapshot("600000.SH", {**self.ROW, **broken})
-            assert "volume" not in quote, broken
+            self.assertNotIn("volume", quote, broken)
 
 
 class LiveQuoteFeedTests(unittest.TestCase):

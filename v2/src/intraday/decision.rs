@@ -429,7 +429,16 @@ fn clamp_inner(round_id: &str, advice: Option<Advice>) -> AiApplication {
             &format!("suggestion_weight_bps:{symbol}"),
             &mut notes,
         );
-        let target_weight_bps = item.target_weight_bps.map(|w| w.clamp(0, 10_000));
+        // Two spellings for one intent is a trap: the prompt asked for
+        // `target_weight_bps`, the model kept answering `weight_bps` (0 of 173
+        // suggestions carried the former today), and the deep-mode path that
+        // lets a named buy exceed the position cap never ran. A non-negative
+        // `weight_bps` on a buy is read as the target weight it plainly means,
+        // so the intent survives either spelling.
+        let target_weight_bps = item
+            .target_weight_bps
+            .or_else(|| item.weight_bps.filter(|weight| *weight > 0))
+            .map(|w| w.clamp(0, 10_000));
         let reason_text = item
             .reason
             .as_deref()

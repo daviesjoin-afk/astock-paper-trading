@@ -18,7 +18,8 @@ use serde_json::{Value, json};
 use super::{
     CreateAccountRequest, MAX_REASON_CHARS, MAX_ROUND_ID_CHARS, MAX_SYMBOL_CHARS,
     MAX_TIME_CHARS, Position, Quote, ResearchEntryPolicy, RunRoundRequest, Slot, SlotBook, apply_buy, apply_sell,
-    decision::{AiApplication, DecisionSignal, FillBaseline, SignalBaseline, proposal_json, proposal_within_bounds},
+    decision::{AiApplication, DecisionSignal, FillBaseline, SignalBaseline, evaluate_quote,
+              proposal_json, proposal_within_bounds},
     fee_cents, labels, split_initial_cash, validate_advice_shape,
     decision::score_candidates_for_research,
 };
@@ -310,6 +311,11 @@ impl IntradayStore {
         // single session reach 35 MB of WAL; 4000 pages (~16 MB) checkpoints
         // often enough to stay small without stalling a round.
         conn.pragma_update(None, "wal_autocheckpoint", 4_000)?;
+        // Checkpoints reuse the WAL file but never shrink it unless this limit
+        // is set: one backfill left a 255 MB -wal beside the 3.6 GB database,
+        // holding that space until the next restart. Cap the file so a
+        // checkpoint can hand the pages back to the filesystem.
+        conn.pragma_update(None, "journal_size_limit", 64 * 1024 * 1024)?;
         let store = Self { conn };
         store.migrate()?;
         Ok(store)
@@ -553,6 +559,25 @@ impl IntradayStore {
         if existing.is_some() {
             return Err(IntradayError::Conflict("account_already_exists".into()));
         }
+        // A fresh account is the only supported reset, so it must not inherit
+        // anything from the state it replaces. The `account` row alone is the
+        // existence check: a reset that deleted only that row (or restored a
+        // file without its account) used to leave `position` rows behind, and
+        // the next round could sell shares the new cash balance never paid
+        // for. Clearing the audit tables too keeps one account's history from
+        // bleeding into another's equity curve.
+        transaction.execute_batch(
+            "DELETE FROM decision; \
+             DELETE FROM quote_snapshot; \
+             DELETE FROM trade; \
+             DELETE FROM equity_point; \
+             DELETE FROM ai_observation; \
+             DELETE FROM evolution; \
+             DELETE FROM trading_day; \
+             DELETE FROM position; \
+             DELETE FROM slot_book; \
+             DELETE FROM account;",
+        )?;
         transaction.execute(
             "INSERT INTO account(id, initial_cash_cents, cash_cents, created_at) VALUES(?,?,?,?)",
             params![
@@ -1817,6 +1842,71 @@ fn store_decision(
     Ok(())
 }
 
+/// Extra score a challenger must beat the weakest holding by, in score points.
+///
+/// The numbers below are the honest round trip of an A-share switch: commission
+/// 3 bps twice, stamp duty 5 bps on the sell, plus slippage. In score points
+/// (roughly 1 point per 100 bps of momentum plus the confirmations) that is
+/// ~18 points, rounded up so a marginal reshuffle never pays for itself out of
+/// the book. Bigger is safer: the goal is to stop the book freezing, not to
+/// churn it.
+fn swap_margin_bps(slot: Slot) -> i64 {
+    match slot {
+        Slot::Steady => 20,
+        Slot::Aggressive => 16,
+    }
+}
+
+/// The holding a challenger should displace, if any.
+///
+/// Only a holding that can actually be sold today is eligible: T+1 makes the
+/// shares bought this session untouchable, so a name bought an hour ago is not
+/// a candidate no matter how weak it looks. Among the sellable ones, the
+/// weakest by live score loses -- that is the whole ranking, deliberately
+/// simple, because the kernel's score is already the thing being compared.
+///
+/// Returns the symbol rather than a `&Position` on purpose: the caller goes on
+/// to mutate the same book, and a borrowed position would keep it immutably
+/// borrowed.
+fn swap_out_candidate(
+    book: &SlotBook,
+    challenger: &DecisionSignal,
+    quote_by_symbol: &BTreeMap<&str, &Quote>,
+    marks: &BTreeMap<String, i64>,
+    margin_bps: i64,
+    already_swapped: bool,
+) -> Option<String> {
+    if already_swapped {
+        return None;
+    }
+    let mut weakest: Option<(String, i64)> = None;
+    for position in &book.positions {
+        if position.quantity <= 0 {
+            continue;
+        }
+        // T+1: shares acquired today cannot fund a rotation today.
+        if position.sellable_quantity < position.quantity {
+            continue;
+        }
+        // A holding that is not priced this round cannot be scored or sold, so
+        // it is not a candidate either.
+        let Some(quote) = quote_by_symbol.get(position.symbol.as_str()).copied() else {
+            continue;
+        };
+        if !quote.can_sell() || marks.get(position.symbol.as_str()).is_none() {
+            continue;
+        }
+        let held = evaluate_quote(Some(quote), challenger.slot, None, &position.symbol);
+        if challenger.score - held.score <= margin_bps.max(0) {
+            continue;
+        }
+        if weakest.as_ref().is_none_or(|(_, score)| held.score < *score) {
+            weakest = Some((position.symbol.clone(), held.score));
+        }
+    }
+    weakest.map(|(symbol, _)| symbol)
+}
+
 fn execute_signals(
     transaction: &Transaction<'_>,
     request: &RunRoundRequest,
@@ -1961,6 +2051,14 @@ fn execute_signals(
             .then_with(|| left.symbol.cmp(&right.symbol))
             .then_with(|| left.slot.cmp(&right.slot))
     });
+    // A full slot used to reject every new idea: 38 000 blocked buys in one
+    // session and not one AI-named buy ever filled, because the only way to
+    // free a seat was a stop-loss or a score-exit. A position cap is meant to
+    // bound how many names a slot holds, not to freeze the book, so a stronger
+    // candidate now displaces the weakest holding it beats by more than the
+    // round trip costs. One swap per slot per round keeps turnover bounded and
+    // the cap intact.
+    let mut swaps: BTreeSet<Slot> = BTreeSet::new();
     for signal in buys {
         let Some(quote) = quote_by_symbol.get(signal.symbol.as_str()).copied() else {
             continue;
@@ -1988,14 +2086,81 @@ fn execute_signals(
             None
         };
         if deep_target_bps.is_none()
-            && books[index].positions.len() >= signal.slot.max_positions()
-            && !books[index]
+            && books[index]
                 .positions
                 .iter()
-                .any(|item| item.symbol == signal.symbol)
+                .all(|item| item.symbol != signal.symbol)
+            && books[index].positions.len() >= signal.slot.max_positions()
         {
-            record_skip(transaction, signal, "max_positions", &mut notes)?;
-            continue;
+            match swap_out_candidate(
+                &books[index],
+                signal,
+                quote_by_symbol,
+                marks,
+                swap_margin_bps(signal.slot),
+                swaps.contains(&signal.slot),
+            ) {
+                Some(victim_symbol) => {
+                    let Some(victim_quote) = quote_by_symbol.get(victim_symbol.as_str()).copied()
+                    else {
+                        record_skip(transaction, signal, "max_positions", &mut notes)?;
+                        continue;
+                    };
+                    let Some(victim_position) = books[index]
+                        .positions
+                        .iter()
+                        .find(|item| item.symbol == victim_symbol)
+                        .cloned()
+                    else {
+                        record_skip(transaction, signal, "max_positions", &mut notes)?;
+                        continue;
+                    };
+                    let quantity = (victim_position.sellable_quantity.min(victim_position.quantity)
+                        / 100
+                        * 100)
+                        .min(victim_position.quantity);
+                    if quantity <= 0 || !victim_quote.can_sell() {
+                        record_skip(transaction, signal, "max_positions", &mut notes)?;
+                        continue;
+                    }
+                    let notional = quantity * victim_quote.price_cents;
+                    let fee = fee_cents("sell", notional)?;
+                    if fee > notional {
+                        record_skip(transaction, signal, "max_positions", &mut notes)?;
+                        continue;
+                    }
+                    apply_sell(
+                        &mut books[index],
+                        &victim_symbol,
+                        quantity,
+                        victim_quote.price_cents,
+                        fee,
+                        created_at,
+                    )?;
+                    transaction.execute(
+                        "INSERT INTO trade(round_id, slot, symbol, side, quantity, price_cents, \
+                         fee_cents, reason, ai_applied, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        params![
+                            request.round_id,
+                            signal.slot.as_str(),
+                            victim_symbol,
+                            "sell",
+                            quantity,
+                            victim_quote.price_cents,
+                            fee,
+                            "rotation",
+                            0,
+                            created_at
+                        ],
+                    )?;
+                    notes.push(format!("rotation_out:{victim_symbol}"));
+                    swaps.insert(signal.slot);
+                }
+                None => {
+                    record_skip(transaction, signal, "max_positions", &mut notes)?;
+                    continue;
+                }
+            }
         }
         let (single_bps, cash_floor_bps) = signal.slot.risk_bps();
         let slot_equity = slot_equity(&books[index], marks)?;

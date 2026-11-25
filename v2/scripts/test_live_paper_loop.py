@@ -96,9 +96,15 @@ class FakeOpener:
                                                        "bias": 9999})
             body = {"choices": [{"message": {"content": content}}]}
             return io.BytesIO(json.dumps(body).encode("utf-8"))
-        path = url.split("/v2/live")[-1]
+        # Keys are written relative to the API root ("/account"), so strip
+        # whichever /v2 prefix the route carries instead of only /v2/live.
+        path = url.split("kernel.invalid", 1)[-1] or "/"
+        if path.startswith("/v2/live"):
+            path = path[len("/v2/live"):]
+        elif path.startswith("/v2"):
+            path = path[len("/v2"):]
         if request.get_method() == "GET":
-            if path in self.fail_get:
+            if path in self.fail_get or "/v2" + path in self.fail_get:
                 raise OSError(f"kernel unavailable: {path}")
             return io.BytesIO(json.dumps(self.get.get(path, {})).encode("utf-8"))
         return io.BytesIO(json.dumps(self.post.get(path, round_response())).encode("utf-8"))
@@ -174,6 +180,25 @@ def make_config(opener, *, feed_result=None, clock=None, ai_on=False,
 
 
 class LivePaperLoopTests(unittest.TestCase):
+    def test_memory_is_re_measured_at_each_session_boundary_not_per_round(self):
+        """A frozen card describes the days it was built on, not today."""
+        opener = FakeOpener(post={"/round": round_response()})
+        config = make_config(opener)
+        refresh = mock.Mock()
+        config.refresh_memory = refresh
+        state = loop.RoundState()
+        kernel = loop.Kernel(config.api, opener=opener)
+        with loop.Log(None, stdout=io.StringIO()) as log:
+            for quote_time in (QUOTE_TIME,                     # Fri 10:03
+                               "2026-11-13T10:06:00+08:00",    # same session
+                               "2026-11-16T09:33:00+08:00"):   # next session
+                fresh = snapshot(quote_time=quote_time)
+                fresh["fetched_at"] = quote_time
+                loop.run_round(config=config, kernel=kernel, log=log,
+                               state=state, snapshot=fresh)
+        self.assertEqual(refresh.call_count, 2,
+                         "re-measure on the first round of each day, not every round")
+
     def test_round_id_is_source_day_and_time_and_retry_is_idempotent(self):
         day, stamp = loop.round_identity(snapshot())
         self.assertEqual(day, "2026-11-13-100300")
@@ -948,18 +973,25 @@ class PromptCacheShapeTests(unittest.TestCase):
                 "market_table": {"cols": ["symbol"], "rows": [["600000.SH", 100]]},
                 "slots": [{"slot": "steady"}], "held_positions": [],
                 "recent_bull_trap_lessons": [], "account_as_of_round_id": "r1",
+                "resident_memory": {"facts": ["do not name buys"]},
+                "own_track_record": {"sessions": 7},
                 "change_distribution": {"up": 1, "down": 2, "flat": 0}}
 
     def test_stable_block_is_identical_across_rounds_and_leads(self):
         first = ai.digest_messages("SYS", self.digest())
-        second = ai.digest_messages("SYS", {**self.digest(), "quote_time": "13:03"})
+        second = ai.digest_messages("SYS", {**self.digest(), "quote_time": "13:03",
+                                            "account_as_of_round_id": "r2"})
         self.assertEqual(first[0], second[0])
         self.assertNotEqual(first[1], second[1], "the volatile tail must change")
         payload = json.loads(first[1]["content"])
         self.assertEqual(list(payload)[0], "stable")
-        self.assertIn("market_table", payload["stable"])
-        self.assertNotIn("slots", payload["stable"], "cash changes every fill")
-        self.assertNotIn("quote_time", payload["stable"])
+        self.assertIn("resident_memory", payload["stable"])
+        self.assertEqual(json.loads(second[1]["content"])["stable"],
+                         payload["stable"], "the cached prefix must be byte-identical")
+        for per_round in ("market_table", "account_as_of_round_id",
+                          "recent_bull_trap_lessons", "slots", "quote_time"):
+            self.assertNotIn(per_round, payload["stable"],
+                             f"{per_round} changes every round and breaks the prefix")
 
 
 class PromptContractTests(unittest.TestCase):
@@ -1141,6 +1173,11 @@ class NewsWatchScopeTests(unittest.TestCase):
     holdings were passed. A candidate could therefore be bought on a round whose
     news block never looked at it."""
 
+    def setUp(self):
+        # The enrichment backoff is module state; do not let one test's
+        # deliberately failed block hide the next test's call.
+        loop._enrichment_skip.clear()
+
     def digest(self, held, ranked):
         return {
             "held_positions": [{"symbol": symbol} for symbol in held],
@@ -1226,6 +1263,151 @@ class NewsWatchScopeTests(unittest.TestCase):
                            snapshot=config.feed_builder())
         self.assertEqual(len(seen["watch"]), 2, "both ranked names are watched")
         self.assertEqual(seen["per_symbol"], [], "no holdings, no per-symbol request")
+
+
+class OptionalEnrichmentTests(unittest.TestCase):
+    """A dead optional endpoint must stop costing every round."""
+
+    def setUp(self):
+        loop._enrichment_skip.clear()
+
+    def test_a_failed_block_is_skipped_for_the_cooldown(self):
+        work = mock.Mock(return_value=None)
+        self.assertIsNone(loop.optional_block("heat", work))
+        self.assertIsNone(loop.optional_block("heat", work))
+        self.assertEqual(work.call_count, 1,
+                         "two dead 同花顺 endpoints paid 40s of every round")
+
+    def test_a_working_block_is_fetched_every_round(self):
+        work = mock.Mock(return_value={"items": [1]})
+        self.assertEqual(loop.optional_block("news", work), {"items": [1]})
+        loop.optional_block("news", work)
+        self.assertEqual(work.call_count, 2)
+
+    def test_the_block_is_tried_again_once_the_cooldown_expires(self):
+        work = mock.Mock(return_value=None)
+        loop.optional_block("heat", work)          # fails, parks 5 rounds
+        for _ in range(loop.ENRICHMENT_SKIP_ROUNDS):
+            self.assertIsNone(loop.optional_block("heat", work))
+        loop.optional_block("heat", work)          # cooldown over: retried
+        self.assertEqual(work.call_count, 2, "an outage must not be permanent")
+
+
+CALENDAR_2026 = {
+    "coverage_start": "2026-01-01", "coverage_end": "2026-12-31",
+    "holidays": [{"name": "national_day", "start": "2026-10-01", "end": "2026-10-07"}],
+}
+
+
+class MarketCalendarTests(unittest.TestCase):
+    """A weekday is not a trading day by default."""
+
+    def setUp(self):
+        self.calendar = loop.MarketCalendar([CALENDAR_2026])
+
+    def run_once_at(self, at):
+        opener = FakeOpener()
+        config = make_config(opener, clock=Clock([at]), max_rounds=1)
+        config.calendar = self.calendar
+        output = io.StringIO()
+        with loop.Log(None, stdout=output) as log:
+            loop.run_loop(config, log=log)
+        return opener, config, output.getvalue()
+
+    def test_weekday_holiday_is_not_traded(self):
+        opener, config, output = self.run_once_at(beijing("2026-10-05", 10, 3))  # Monday
+        self.assertEqual(opener.calls, [], "a holiday posts no round")
+        self.assertEqual(config.feed_builder.call_count, 0,
+                         "a holiday fetches no frozen snapshot")
+        self.assertIn("market_holiday", output)
+
+    def test_day_outside_every_calendar_is_never_traded(self):
+        opener, config, output = self.run_once_at(beijing("2027-01-04", 10, 3))
+        self.assertEqual(opener.calls, [])
+        self.assertEqual(config.feed_builder.call_count, 0)
+        self.assertIn("calendar_coverage_missing", output,
+                      "a missing calendar is reported, not guessed around")
+
+    def test_next_open_skips_holidays_and_stops_at_coverage_end(self):
+        self.assertEqual(
+            loop.next_session_open(beijing("2026-09-30", 15, 30), SHANGHAI, self.calendar),
+            beijing("2026-10-08", 9, 30))
+        self.assertEqual(
+            loop.next_session_open(beijing("2026-12-31", 15, 30), SHANGHAI, self.calendar),
+            beijing("2027-01-01", 9, 30),
+            "the walk stops on the first uncovered day so it is reported")
+
+    def test_several_year_files_combine(self):
+        nxt = {"coverage_start": "2027-01-01", "coverage_end": "2027-12-31",
+               "holidays": [{"name": "new_year", "start": "2027-01-01", "end": "2027-01-03"}]}
+        calendar = loop.MarketCalendar([CALENDAR_2026, nxt])
+        self.assertEqual(calendar.day(beijing("2027-01-01", 10, 0)), "holiday")
+        self.assertEqual(calendar.day(beijing("2027-01-04", 10, 0)), "trading")
+        self.assertEqual(
+            loop.next_session_open(beijing("2026-12-31", 15, 30), SHANGHAI, calendar),
+            beijing("2027-01-04", 9, 30))
+
+    def test_bundled_calendar_loads_by_default(self):
+        paths = loop.default_calendar_paths()
+        self.assertTrue(paths, "data/calendar-*.json must ship with the loop")
+        calendar = loop.MarketCalendar.load(paths)
+        self.assertEqual(calendar.day(beijing("2026-10-01", 10, 0)), "holiday")
+        self.assertEqual(calendar.day(beijing("2026-11-25", 10, 0)), "trading")
+
+
+class ConfigWiringTests(unittest.TestCase):
+    def test_cli_paths_reach_the_config_so_memory_can_refresh(self):
+        """`refresh_memory` re-reads these; dropping them froze the card."""
+        args = loop.build_parser().parse_args([
+            "--ledger-db", "ledger.sqlite3", "--memory-root", "memory-root"])
+        with mock.patch.object(loop, "load_track_record", return_value=None),              mock.patch.object(loop, "refresh_resident_block", return_value=None):
+            config = loop.config_from_args(args)
+        self.assertEqual(config.ledger_db, "ledger.sqlite3")
+        self.assertEqual(config.memory_root, "memory-root")
+        self.assertIsNotNone(config.calendar, "the bundled calendar is loaded by default")
+
+
+class AiCostControlTests(unittest.TestCase):
+    """A round that cannot use advice must not buy advice."""
+
+    def test_unreachable_kernel_costs_no_llm_call(self):
+        opener = FakeOpener(get={"/account": {}, "/trades": []},
+                            post={"/round": round_response()},
+                            fail_get=("/account", "/v2/health"))
+        config = make_config(opener, ai_on=True)
+        output = io.StringIO()
+        with loop.Log(None, stdout=output) as log:
+            posted = loop.run_round(
+                config=config, kernel=loop.Kernel(config.api, opener=opener),
+                log=log, state=loop.RoundState(),
+                snapshot=config.feed_builder())
+        self.assertFalse(posted)
+        self.assertEqual([call for call in opener.calls
+                          if "/chat/completions" in call[1]], [],
+                         "no advice is bought for a round that cannot be posted")
+        self.assertIn("kernel_unreachable", output.getvalue())
+
+    def test_a_deadline_does_not_resend_the_same_prompt(self):
+        """The kernel's own request may still be running; do not bill twice."""
+        kernel_opener = FakeOpener(get={"/account": {}, "/trades": []},
+                                   post={"/round": round_response()})
+        provider_calls = []
+
+        def slow(request, timeout=None):
+            if request.full_url.endswith("/chat/completions"):
+                provider_calls.append(request.full_url)
+                return io.BytesIO(b'{"choices": [{"message": {"content": "{}"}}]}')
+            return kernel_opener(request, timeout=timeout)
+
+        config = make_config(slow, ai_on=True)
+        with mock.patch.object(loop, "AI_DEADLINE_SECS", 0.001),              mock.patch.object(loop, "_with_deadline_result",
+                              side_effect=lambda work, seconds=None, label=None:
+                              (False, None, None)),              loop.Log(None, stdout=io.StringIO()) as log:
+            loop.run_round(config=config, kernel=loop.Kernel(config.api, opener=slow),
+                           log=log, state=loop.RoundState(),
+                           snapshot=config.feed_builder())
+        self.assertEqual(provider_calls, [],
+                         "a timed-out kernel call must not be repeated directly")
 
 
 if __name__ == "__main__":

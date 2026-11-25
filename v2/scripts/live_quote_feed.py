@@ -411,6 +411,16 @@ def quote_from_snapshot(symbol: str, row: Mapping[str, Any] | None,
 # beyond this is treated as unknown rather than fed to the model as a real VWAP.
 VWAP_SANITY_BPS = 1_000
 
+# ``turnover_pct`` carries two decimals, so the share count recovered from it
+# can be off by half a tick (0.005 of a percent) either way. That relative error
+# `0.005 / turnover * 10_000` bps propagates straight into the implied VWAP:
+# ~51 bps at the median 0.98% turnover, but 128 bps for the bottom decile and
+# more than 1 000 bps for a quiet name. The prompt's "below the VWAP" rule fires
+# at 120 bps, so a rounding artefact was being reported as a real breakdown for
+# most of the market. A volume recovered from a turnover this coarse is refused
+# once its own uncertainty is a large share of that rule.
+VWAP_MAX_RECOVERY_BPS = 60
+
 
 def _volume_from_turnover(row: Mapping[str, Any], quote: Mapping[str, Any]) -> int | None:
     """Recover today's traded shares from cumulative turnover.
@@ -419,8 +429,9 @@ def _volume_from_turnover(row: Mapping[str, Any], quote: Mapping[str, Any]) -> i
     count, which left the VWAP line the prompt reasons about permanently
     unknown. Turnover percent is traded shares over free-float shares, and
     free-float shares = float market cap / price, so the share count follows
-    from three published facts. Anything outside the sanity bound stays absent:
-    a plausible-looking wrong VWAP is worse than an acknowledged gap.
+    from three published facts. Anything the two-decimal turnover cannot pin
+    down stays absent: a plausible-looking wrong VWAP is worse than an
+    acknowledged gap, because it reads as a real signal.
     """
     amount_wan = finite_number(row.get("amount_wan"))
     turnover = finite_number(row.get("turnover_pct"))
@@ -432,6 +443,10 @@ def _volume_from_turnover(row: Mapping[str, Any], quote: Mapping[str, Any]) -> i
     if amount_wan is None or amount_wan <= 0 or turnover is None or turnover <= 0:
         return None
     if float_cap_yi is None or float_cap_yi <= 0:
+        return None
+    # Half a tick of the two-decimal turnover, as a share of the turnover itself.
+    uncertainty_bps = 0.005 / turnover * 10_000
+    if uncertainty_bps > VWAP_MAX_RECOVERY_BPS:
         return None
     price = price_cents / 100
     free_float_shares = float_cap_yi * 1e8 / price

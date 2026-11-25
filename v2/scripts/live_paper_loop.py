@@ -105,6 +105,64 @@ def in_session(at: datetime, close: time_cls) -> bool:
             or (AFTERNOON_OPEN <= wall <= afternoon_close))
 
 
+DEFAULT_CALENDAR_GLOB = "calendar-*.json"
+DEFAULT_CALENDAR_DIR = feed.CALENDAR_DIR
+
+
+class MarketCalendar:
+    """Exchange holidays from the bundled SH/SZ calendar files.
+
+    `in_session` alone only knows weekends, so on a weekday holiday the loop
+    kept fetching a frozen last-close snapshot, the kernel rolled T+1 forward
+    and the book traded on stale prices. A day no file covers is `unknown` and
+    is never traded: guessing "weekday means open" is exactly that failure.
+    """
+
+    def __init__(self, documents: Sequence[Mapping[str, Any]]):
+        self.ranges: list[tuple[str, str]] = []
+        self.holidays: list[tuple[str, str]] = []
+        for document in documents:
+            start, end = str(document["coverage_start"]), str(document["coverage_end"])
+            if start > end:
+                raise LoopError(f"calendar coverage {start}..{end} is inverted")
+            self.ranges.append((start, end))
+            for item in document.get("holidays") or []:
+                self.holidays.append((str(item["start"]), str(item["end"])))
+
+    @classmethod
+    def load(cls, paths: Sequence[str | Path]) -> "MarketCalendar":
+        documents = []
+        for path in paths:
+            try:
+                documents.append(json.loads(Path(path).read_text(encoding="utf-8")))
+            except (OSError, ValueError, KeyError) as error:
+                raise LoopError(f"unreadable calendar {path}: {error}") from error
+        if not documents:
+            raise LoopError("no trading calendar found")
+        return cls(documents)
+
+    def day(self, at: datetime) -> str:
+        key = at.date().isoformat()
+        if not any(start <= key <= end for start, end in self.ranges):
+            return "unknown"
+        if at.weekday() >= 5:
+            return "weekend"
+        if any(start <= key <= end for start, end in self.holidays):
+            return "holiday"
+        return "trading"
+
+
+def default_calendar_paths() -> list[Path]:
+    return sorted(DEFAULT_CALENDAR_DIR.glob(DEFAULT_CALENDAR_GLOB))
+
+
+def market_day(at: datetime, calendar: "MarketCalendar | None") -> str:
+    """`trading`, `weekend`, `holiday` or `unknown`; weekday-only without a calendar."""
+    if calendar is None:
+        return "weekend" if at.weekday() >= 5 else "trading"
+    return calendar.day(at)
+
+
 def seconds_to_next_boundary(at: datetime, interval: int) -> float:
     """Sleep to the next absolute interval boundary, not a fixed interval.
 
@@ -347,6 +405,13 @@ def run_round(*, config: "Config", kernel: Kernel, log: Log,
                  quote_time=snapshot.get("quote_time"))
         return False
     state.start_day(day)
+    # The track record and resident facts are functions of the last settled
+    # sessions, so they must be re-measured at the session boundary instead of
+    # being frozen at process start.
+    if state.day == day and not state.round_ids:
+        refresh = getattr(config, "refresh_memory", None)
+        if callable(refresh):
+            refresh()
     held_since = time.monotonic()
 
     advice = None
@@ -356,6 +421,12 @@ def run_round(*, config: "Config", kernel: Kernel, log: Log,
             account = kernel.get("/v2/live/account")
         except Exception as error:  # noqa: BLE001 - digest state is optional
             log.emit("account_read_failed", reason=str(error))
+            if _kernel_unreachable(error) and _kernel_is_down(kernel):
+                # The round itself is posted to this kernel, so advice bought
+                # now can never be applied: 24 such rounds cost 4M tokens.
+                log.emit("round_skipped", round_id=round_id,
+                         reason=f"kernel_unreachable: {type(error).__name__}")
+                return False
         try:
             trades = kernel.get("/v2/live/trades")
         except Exception as error:  # noqa: BLE001 - digest state is optional
@@ -369,25 +440,29 @@ def run_round(*, config: "Config", kernel: Kernel, log: Log,
         held, candidates = news_watch_scope(digest)
         # Per-symbol lookups are the slow part, so only holdings get one; the
         # ranked names still match against the two market wires already in hand.
-        news_block = fetch_news_block(snapshot, held + candidates,
-                                      per_symbol_watch=held[:NEWS_PER_SYMBOL_LIMIT])
+        news_block = optional_block(
+            "news", lambda: fetch_news_block(
+                snapshot, held + candidates,
+                per_symbol_watch=held[:NEWS_PER_SYMBOL_LIMIT]))
         digest = attach_news(digest, news_block)
-        digest = attach_hot(digest, fetch_heat_block())
-        digest = attach_northbound(digest, fetch_northbound_block())
+        digest = attach_hot(digest, optional_block("heat", fetch_heat_block))
+        digest = attach_northbound(
+            digest, optional_block("northbound", fetch_northbound_block))
         digest = attach_track_record(digest, config.track_record)
         if config.resident_memory:
             digest = attach_resident_memory(digest, config.resident_memory)
         settings_used = False
+        direct_ok = False
         try:
             # `urllib`'s timeout bounds a single socket operation, not the
             # handshake: an unreachable provider leaves connect() in SYN-SENT
             # and the call hangs far past any per-op timer. Give the whole
             # request a wall-clock deadline so one dead endpoint cannot cost
             # the session its rounds.
-            settings_resp = _with_deadline(
+            answered, settings_resp, settings_error = _with_deadline_result(
                 lambda: kernel.post("/v2/settings/ai-advice", digest),
                 seconds=AI_DEADLINE_SECS, label="ai")
-            if isinstance(settings_resp, dict) and (settings_resp.get("ok") or settings_resp.get("disabled")):
+            if answered and isinstance(settings_resp, dict) and (settings_resp.get("ok") or settings_resp.get("disabled")):
                 advice = settings_resp.get("advice")
                 settings_used = True
                 # The kernel owns this call, so only it can report what the
@@ -400,9 +475,28 @@ def run_round(*, config: "Config", kernel: Kernel, log: Log,
                          cached_prompt_tokens=usage.get("cached_prompt_tokens"),
                          total_tokens=usage.get("total_tokens"),
                          path="settings")
-        except Exception:  # noqa: BLE001 - fall back to direct raw_advice if endpoint unavailable
-            settings_used = False
-        if not settings_used:
+            elif answered:
+                # The kernel answered and refused. Say why instead of leaving
+                # the round with a bare advice=false, then fall back as before.
+                reason = settings_resp.get("error") if isinstance(settings_resp, dict) else "no_response"
+                log.emit("ai_settings_failed", round_id=round_id, error=str(reason))
+                direct_ok = True
+            elif settings_error is not None:
+                # It answered with an HTTP error: still a response, so the
+                # endpoint is reachable but unusable.
+                log.emit("ai_settings_failed", round_id=round_id,
+                         error=f"{type(settings_error).__name__}: {settings_error}")
+                direct_ok = True
+            else:
+                # Deadline hit. The kernel's own request may still be running,
+                # so a second 166k-token call would bill the prompt twice.
+                log.emit("ai_settings_failed", round_id=round_id,
+                         error="settings_deadline_exceeded")
+        except Exception as error:  # noqa: BLE001 - report, then decide on fallback
+            log.emit("ai_settings_failed", round_id=round_id,
+                     error=f"{type(error).__name__}: {error}")
+            direct_ok = True
+        if not settings_used and direct_ok:
             # Give the transport a timeout inside the deadline so it fails on
             # its own terms and logs a real reason, rather than being abandoned.
             advice = _with_deadline(
@@ -483,7 +577,11 @@ class Config:
                  sleep: Callable[[float], None] = time.sleep,
                  feed_builder: Callable[..., Mapping[str, Any]] | None = None,
                  track_record: Mapping[str, Any] | None = None,
-                 resident_memory: str | None = None):
+                 resident_memory: str | None = None,
+                 ledger_db: str | None = None,
+                 memory_root: str | None = None,
+                 calendar: MarketCalendar | None = None):
+        self.calendar = calendar
         self.api, self.universe, self.history_db = api, universe, history_db
         self.interval, self.close = interval, close
         self.ai_on, self.max_rounds, self.once = ai_on, max_rounds, once
@@ -491,24 +589,48 @@ class Config:
         self.llm_key, self.llm_model = llm_key, llm_model
         self.track_record = track_record
         self.resident_memory = resident_memory
+        self.ledger_db, self.memory_root = ledger_db, memory_root
         self.batch, self.log_path = batch, log_path
         self.opener, self.clock, self.sleep = opener, clock, sleep
         self.feed_builder = feed_builder or feed.build_snapshot
 
+    def refresh_memory(self) -> None:
+        """Re-measure the observer's own record from the settled ledger.
 
-def next_session_open(after: datetime, zone: ZoneInfo) -> datetime:
-    """The next 09:30 in `zone` strictly after `after`.
+        Loading it only in ``config_from_args`` froze the card at process start:
+        a resident loop that stayed up for a week kept telling the model about
+        the week before, and a loop started before the first session closed
+        handed it an empty card for the rest of the day. The record is a
+        function of the last settled sessions, so it belongs to the session
+        boundary, not to the process.
+        """
+        card = load_track_record(self.ledger_db) if self.ledger_db else None
+        if card is not None:
+            self.track_record = card
+        if self.memory_root:
+            refreshed = refresh_resident_block(self.memory_root, None, card=card)
+            if refreshed:
+                self.resident_memory = refreshed
+
+
+def next_session_open(after: datetime, zone: ZoneInfo,
+                      calendar: MarketCalendar | None = None) -> datetime:
+    """The next 09:30 in `zone` strictly after `after` on a trading day.
 
     Used to sleep across the close instead of exiting. Exiting would hand the
     process to systemd's Restart=always, which turns every closed-market minute
     into a fresh start-exit cycle and floods the journal with noise.
+
+    Holidays are skipped. A day no calendar covers stops the walk there: the
+    loop wakes on it, reports `calendar_coverage_missing` and does not trade,
+    so a missing calendar surfaces the next morning instead of being guessed.
     """
     local = after.astimezone(zone)
     candidate = local.replace(hour=MORNING_OPEN.hour, minute=MORNING_OPEN.minute,
                               second=0, microsecond=0)
     if candidate <= local:
         candidate += timedelta(days=1)
-    while candidate.weekday() >= 5:
+    while market_day(candidate, calendar) in ("weekend", "holiday"):
         candidate += timedelta(days=1)
     return candidate
 
@@ -524,7 +646,8 @@ def run_loop(config: Config, *, log: Log | None = None) -> int:
     try:
         while True:
             now = local_now(config.clock, config.zone)
-            if in_session(now, config.close):
+            day_kind = market_day(now, config.calendar)
+            if day_kind == "trading" and in_session(now, config.close):
                 last_idle_reason = None
                 waits = 0
                 if config.max_rounds is None or rounds < config.max_rounds:
@@ -538,12 +661,16 @@ def run_loop(config: Config, *, log: Log | None = None) -> int:
                     now = local_now(config.clock, config.zone)
                 else:
                     log.emit("round_limit_reached", rounds=rounds)
-            elif now.weekday() >= 5:
+            elif day_kind != "trading":
                 # Log once per state change, not once per poll: a weekend or a
                 # lunch break would otherwise write an identical line forever.
-                if last_idle_reason != "weekend":
-                    last_idle_reason = "weekend"
-                    log.emit("outside_session", reason="weekend",
+                # `unknown` means no calendar covers today; it is reported as
+                # its own reason so the watch can alert instead of idling.
+                reason = {"weekend": "weekend", "holiday": "market_holiday",
+                          "unknown": "calendar_coverage_missing"}[day_kind]
+                if last_idle_reason != reason:
+                    last_idle_reason = reason
+                    log.emit("outside_session", reason=reason,
                              local_time=now.isoformat())
             else:
                 if last_idle_reason != "not_in_session":
@@ -553,7 +680,7 @@ def run_loop(config: Config, *, log: Log | None = None) -> int:
             if config.once:
                 return 0
             past_close = (now.timetz().replace(tzinfo=None) >= config.close
-                          or now.weekday() >= 5 )
+                          or day_kind != "trading")
             if past_close:
                 # Settle the day's record once, then wait for the next open
                 # rather than exiting.
@@ -562,7 +689,7 @@ def run_loop(config: Config, *, log: Log | None = None) -> int:
                                  state=state, now=now)
                 if config.max_rounds is not None and rounds >= config.max_rounds:
                     return 0
-                target = next_session_open(now, config.zone)
+                target = next_session_open(now, config.zone, config.calendar)
                 delay = max(1.0, (target - now).total_seconds())
                 waits += 1
                 if waits > MAX_CONSECUTIVE_WAITS:
@@ -603,16 +730,24 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-rounds", type=int, default=None)
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--timezone", default=DEFAULT_TIMEZONE)
+    parser.add_argument("--calendar", action="append", default=None,
+                        help="SH/SZ trading calendar JSON; repeat for several years "
+                             "(default: every data/calendar-*.json)")
     parser.add_argument("--log", default=str(DEFAULT_LOG_PATH))
     return parser
 
 
-def refresh_resident_block(path: str | None, ledger_db: str | None) -> str | None:
+def refresh_resident_block(path: str | None, ledger_db: str | None,
+                           card: Mapping[str, Any] | None = None) -> str | None:
     """Re-measure the resident block from the ledger, then read it back.
 
     A frozen block describes the days it was built on and slowly stops being
     true. Re-deriving at each session start keeps the facts on the newest
     settled sessions while learned rules survive in ``resident.json``.
+
+    ``card`` lets the caller share a scorecard it already measured: walking a
+    multi-gigabyte ledger twice for the same numbers costs the first round of
+    the session about eight seconds.
     """
     if not path:
         return None
@@ -622,14 +757,16 @@ def refresh_resident_block(path: str | None, ledger_db: str | None) -> str | Non
         from pathlib import Path as _Path
         import sqlite3
 
-        if ledger_db:
+        if card is None and ledger_db:
             db = sqlite3.connect(_Path(ledger_db).resolve().as_uri() + "?mode=ro", uri=True)
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA query_only=ON")
             try:
-                refresh(_Path(path), scorecard(collect(db)))
+                card = scorecard(collect(db))
             finally:
                 db.close()
+        if card is not None:
+            refresh(_Path(path), card)
         return render_resident(read_resident(_Path(path))) or None
     except Exception:  # noqa: BLE001 - memory is an enhancement, not a precondition
         return load_resident_block(path)
@@ -655,41 +792,115 @@ blocks are therefore run on a worker thread with a wall-clock deadline and
 abandoned when it passes.
 """
 
+ENRICH_DEADLINE_SECS = 6.0
+"""Ceiling for a single-endpoint enrichment (heat, northbound).
+
+These are one request each and normally answer in well under a second, so a
+dead endpoint is identified quickly instead of holding the round for the full
+multi-lookup budget.
+"""
+
+ENRICHMENT_SKIP_ROUNDS = 5
+"""How many rounds a failed optional block stays skipped.
+
+Both 同花顺 endpoints (market heat, northbound flow) are unreachable from this
+host: every round paid their deadline for a block that always came back empty,
+which pushed a three-minute round past ninety seconds. A failure now parks the
+block for five rounds (about fifteen minutes) — the round keeps its margin and
+the block returns by itself when the source does. Counting rounds instead of
+wall time keeps the check free of a clock the tests already control elsewhere.
+"""
+
+_enrichment_skip: dict[str, int] = {}
+
+
+def optional_block(name: str, work: Callable[[], Any]) -> Any:
+    """Fetch an additive block, skipping it while its last attempt failed."""
+    remaining = _enrichment_skip.get(name, 0)
+    if remaining > 0:
+        _enrichment_skip[name] = remaining - 1
+        return None
+    block = work()
+    if block:
+        _enrichment_skip.pop(name, None)
+    else:
+        _enrichment_skip[name] = ENRICHMENT_SKIP_ROUNDS
+    return block
+
+
+def _kernel_unreachable(error: BaseException) -> bool:
+    """True when no HTTP response arrived at all (refused, DNS, timeout).
+
+    An `HTTPError` is a real answer from the kernel, so it is never
+    "unreachable"; it subclasses `URLError`, hence the order of the checks.
+    """
+    if isinstance(error, urllib.error.HTTPError):
+        return False
+    return isinstance(error, (urllib.error.URLError, OSError))
+
+
+def _kernel_is_down(kernel: "Kernel") -> bool:
+    """One cheap probe: is the kernel itself unreachable, or just one route?
+
+    A single failed read is not proof -- `/account` can be broken while the
+    round endpoint still accepts work -- so only an unreachable `/v2/health`
+    stops the round.
+    """
+    try:
+        kernel.get("/v2/health")
+        return False
+    except Exception as error:  # noqa: BLE001 - any answer at all means "up"
+        return _kernel_unreachable(error)
+
 
 def _with_deadline(work: Callable[[], Any], seconds: float = NEWS_DEADLINE_SECS,
                    label: str = "enrichment") -> Any:
     """Run ``work`` but give up after ``seconds``; never propagates its errors."""
+    ok, value, _ = _with_deadline_result(work, seconds, label)
+    return value if ok else None
+
+
+def _with_deadline_result(work: Callable[[], Any],
+                          seconds: float = NEWS_DEADLINE_SECS,
+                          label: str = "enrichment") -> tuple[bool, Any, BaseException | None]:
+    """Like ``_with_deadline`` but reports the failure instead of hiding it.
+
+    The caller has to tell "the kernel answered and refused" (a decision) from
+    "nothing came back before the deadline" (an outage). Only the second one
+    used to trigger a duplicate 166k-token prompt through the direct path.
+    Returns ``(answered, value, error)``; a timeout is ``(False, None, None)``.
+    """
     from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
     pool = ThreadPoolExecutor(max_workers=1)
     try:
-        return pool.submit(work).result(timeout=seconds)
+        return True, pool.submit(work).result(timeout=seconds), None
     except FutureTimeout:
-        return None
-    except Exception:  # noqa: BLE001 - additive data is never a precondition
-        return None
+        return False, None, None
+    except Exception as error:  # noqa: BLE001 - additive data is never a precondition
+        return False, None, error
     finally:
         # Do not join: the abandoned call may still be waiting on a socket.
         pool.shutdown(wait=False, cancel_futures=True)
 
 
-def fetch_northbound_block() -> Mapping[str, Any] | None:
+def fetch_northbound_block(seconds: float = ENRICH_DEADLINE_SECS) -> Mapping[str, Any] | None:
     """Northbound flows for this round, when the source can serve them."""
     def work() -> Mapping[str, Any] | None:
         from live_news import fetch_northbound
         from astock_public import PublicClient
         from source_http import SourceHttp
         return fetch_northbound(PublicClient(http=SourceHttp(timeout=6)))
-    return _with_deadline(work, label="northbound")
+    return _with_deadline(work, seconds, label="northbound")
 
 
-def fetch_heat_block() -> Mapping[str, Any] | None:
+def fetch_heat_block(seconds: float = ENRICH_DEADLINE_SECS) -> Mapping[str, Any] | None:
     """Market heat and concept tags, fetched once per round."""
     def work() -> Mapping[str, Any] | None:
         from live_news import fetch_hot_and_sectors
         from astock_public import PublicClient
         from source_http import SourceHttp
         return fetch_hot_and_sectors(PublicClient(http=SourceHttp(timeout=6)), limit=30)
-    return _with_deadline(work, label="heat")
+    return _with_deadline(work, seconds, label="heat")
 
 
 def news_watch_scope(digest: Mapping[str, Any], *,
@@ -777,6 +988,7 @@ def config_from_args(args: argparse.Namespace) -> Config:
         raise LoopError("--interval must be positive")
     if args.max_rounds is not None and args.max_rounds <= 0:
         raise LoopError("--max-rounds must be positive")
+    card = load_track_record(args.ledger_db)
     return Config(
         api=args.api, universe=args.universe, history_db=args.history_db,
         interval=args.interval, close=parse_clock(args.close),
@@ -786,8 +998,13 @@ def config_from_args(args: argparse.Namespace) -> Config:
         llm_key=os.environ.get("ASTOCK_LLM_KEY", ""),
         llm_model=os.environ.get("ASTOCK_LLM_MODEL", feed.DEFAULT_LLM_MODEL),
         log_path=args.log,
-        track_record=load_track_record(args.ledger_db),
-        resident_memory=refresh_resident_block(args.memory_root, args.ledger_db),
+        track_record=card,
+        resident_memory=refresh_resident_block(args.memory_root, None, card=card),
+        # Without these two, `Config.refresh_memory` had nothing to re-read and
+        # the card stayed frozen at process start for as long as the loop ran.
+        ledger_db=args.ledger_db,
+        memory_root=args.memory_root,
+        calendar=MarketCalendar.load(args.calendar or default_calendar_paths()),
     )
 
 

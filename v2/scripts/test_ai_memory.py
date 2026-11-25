@@ -134,6 +134,15 @@ class TrackRecordTests(unittest.TestCase):
         out = live_ai.attach_track_record({}, card)
         self.assertIs(out["own_track_record"], card)
 
+    def test_a_card_with_no_scored_regime_is_not_sent(self):
+        # "sessions: 0, by_regime: {}" only invited the model to narrate its own
+        # emptiness and hedge; no evidence is better than an empty verdict.
+        import live_ai
+        digest = {"sample_count": 1}
+        live_ai.attach_track_record(
+            digest, {"sessions": 0, "skipped_sessions": 7, "by_regime": {}})
+        self.assertNotIn("own_track_record", digest)
+
 
 class ClosedSessionTests(unittest.TestCase):
     """A session that stopped at 10:30 leaves a midday price, not a close."""
@@ -183,6 +192,27 @@ class ClosedSessionTests(unittest.TestCase):
                 self.assertTrue(card["closed_sessions_only"])
                 self.assertEqual(
                     card["by_regime"]["mixed"]["blocked_symbols"]["cases"], 25)
+
+    def test_a_utc_close_stamp_is_judged_in_shanghai_time(self):
+        # The ledger writes ``finished_at`` in UTC: 06:57+00:00 is 14:57 in
+        # Shanghai, well past the 14:50 close guard. Comparing the raw UTC
+        # clock against 14:50 skipped every session and handed the observer an
+        # empty track record for a week.
+        with tempfile.TemporaryDirectory() as tmp:
+            with ledger(Path(tmp)) as db:
+                self.build(db, close_stamp="2026-11-20T06:57:00+00:00")
+                card = ai_memory.scorecard(ai_memory.collect(db))
+                self.assertEqual(card["sessions"], 1)
+                self.assertEqual(card["skipped_sessions"], 0)
+                self.assertIn("mixed", card["by_regime"])
+
+    def test_a_utc_stamp_before_the_close_is_still_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with ledger(Path(tmp)) as db:
+                self.build(db, close_stamp="2026-11-20T03:00:00+00:00")  # 11:00 CST
+                card = ai_memory.scorecard(ai_memory.collect(db))
+                self.assertEqual(card["sessions"], 0)
+                self.assertEqual(card["skipped_sessions"], 1)
 
 
 class SameWindowTests(unittest.TestCase):
