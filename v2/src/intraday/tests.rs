@@ -2155,3 +2155,60 @@ fn the_stated_basis_is_persisted_so_a_close_review_can_read_it() {
     });
     assert!(store.run_round(&plain).unwrap().ai.market_state.is_none());
 }
+
+#[test]
+fn reconcile_reports_a_clean_ledger_as_clean() {
+    let mut db = store();
+    buy(&mut db, "r-1", "2026-11-20", "600000.SH");
+    assert_eq!(db.reconcile().unwrap(), Vec::new(),
+               "a freshly written ledger must balance");
+}
+
+#[test]
+fn reconcile_catches_cash_that_does_not_match_its_own_trades() {
+    // The live book carried ~620 CNY of unexplained cash for days after a reset
+    // deleted the fills but not their effect. Nothing reconciled it because
+    // nothing looked, so this check exists to make that drift loud.
+    let mut db = store();
+    buy(&mut db, "r-1", "2026-11-20", "600000.SH");
+    db.conn
+        .execute("UPDATE account SET cash_cents = cash_cents + 12_345", [])
+        .unwrap();
+    let issues = db.reconcile().unwrap();
+    assert!(issues.iter().any(|item| item.kind == "cash_mismatch"),
+            "a cash drift must be reported, got {issues:?}");
+}
+
+#[test]
+fn reconcile_catches_a_position_its_trades_do_not_explain() {
+    let mut db = store();
+    buy(&mut db, "r-1", "2026-11-20", "600000.SH");
+    // An orphan book row: shares the new balance never paid for.
+    db.conn
+        .execute(
+            "INSERT INTO position(slot, symbol, quantity, sellable_quantity, avg_cost_cents, \
+             updated_at) VALUES('steady','999999.SH',300,300,1000,'2026-11-20T09:31:00+08:00')",
+            [],
+        )
+        .unwrap();
+    let issues = db.reconcile().unwrap();
+    let orphan = issues
+        .iter()
+        .find(|item| item.kind == "position_mismatch" && item.subject == "999999.SH")
+        .expect("an orphan position must be reported");
+    assert_eq!((orphan.stored, orphan.rebuilt), (300, 0));
+}
+
+#[test]
+fn reconcile_catches_a_position_the_books_lost() {
+    let mut db = store();
+    buy(&mut db, "r-1", "2026-11-20", "600000.SH");
+    db.conn
+        .execute("DELETE FROM position WHERE symbol='600000.SH'", [])
+        .unwrap();
+    let issues = db.reconcile().unwrap();
+    assert!(issues
+        .iter()
+        .any(|item| item.kind == "position_missing" && item.subject == "600000.SH"),
+        "a paid-for position with no book row must be reported, got {issues:?}");
+}

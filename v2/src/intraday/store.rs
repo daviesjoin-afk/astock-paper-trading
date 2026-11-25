@@ -1396,6 +1396,130 @@ pub const AUDIT_RETENTION_DAYS: i64 = 10;
 /// without shipping years of ledger history on every 30-second refresh.
 pub const ROUND_LIST_LIMIT: usize = 600;
 
+/// One way the stored ledger can disagree with itself.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LedgerInconsistency {
+    /// Stable machine name, e.g. `cash_mismatch` or `position_mismatch`.
+    pub kind: String,
+    /// What the stored row says.
+    pub stored: i64,
+    /// What replaying the trade rows says it should be.
+    pub rebuilt: i64,
+    /// The row this concerns: a slot name, a symbol, or empty.
+    pub subject: String,
+}
+
+impl IntradayStore {
+    /// Replay the ledger and report every place it disagrees with itself.
+    ///
+    /// Cash and positions are stored alongside the trades that produced them,
+    /// so a bug in one write path shows up as a permanent, silent drift rather
+    /// than an error: the live book carried ~620 CNY of unexplained cash for
+    /// days because a reset deleted the trades but not their effect. Nothing
+    /// reconciled that, because nothing was checking.
+    ///
+    /// Read-only on purpose: this reports, it never repairs. A drift has a
+    /// cause, and rewriting the balance would hide it.
+    pub fn reconcile(&self) -> IntradayResult<Vec<LedgerInconsistency>> {
+        let mut out = Vec::new();
+        let account = ensure_account(&self.conn)?;
+        // Every fill, not `trades()`: that one is deliberately capped at the
+        // newest 1 000 for the console, and a reconcile over a truncated ledger
+        // would report a phantom drift.
+        let mut statement = self.conn.prepare(
+            "SELECT symbol, side, quantity, price_cents, fee_cents FROM trade \
+             WHERE reason NOT LIKE 'void:%' ORDER BY id",
+        )?;
+        let fills = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        // Cash: start from the initial balance and replay every fill. Buys cost
+        // notional plus fee, sells return notional minus fee.
+        let mut cash = account.initial_cash_cents;
+        for (_, side, quantity, price_cents, fee_cents) in &fills {
+            let gross = quantity.saturating_mul(*price_cents);
+            cash = if side == "buy" {
+                cash.saturating_sub(gross).saturating_sub(*fee_cents)
+            } else {
+                cash.saturating_add(gross).saturating_sub(*fee_cents)
+            };
+        }
+        if cash != account.cash_cents {
+            out.push(LedgerInconsistency {
+                kind: "cash_mismatch".into(),
+                stored: account.cash_cents,
+                rebuilt: cash,
+                subject: String::new(),
+            });
+        }
+        // The two slot books must add up to the account: they are the same money
+        // seen from two places, and a transfer bug would show here first.
+        let books = read_books(&self.conn)?;
+        let book_total: i64 = books.iter().map(|book| book.cash_cents).sum();
+        if book_total != account.cash_cents {
+            out.push(LedgerInconsistency {
+                kind: "slot_cash_total_mismatch".into(),
+                stored: account.cash_cents,
+                rebuilt: book_total,
+                subject: String::new(),
+            });
+        }
+        // Positions: the held quantity must equal the net of the fills. A symbol
+        // can sit in both slot books at once, so the comparison is per symbol
+        // across all books -- taking the ledger once per book would report the
+        // second book as an orphan.
+        let mut ledger: BTreeMap<String, i64> = BTreeMap::new();
+        for (symbol, side, quantity, _, _) in &fills {
+            let entry = ledger.entry(symbol.clone()).or_insert(0);
+            *entry = if side == "buy" {
+                entry.saturating_add(*quantity)
+            } else {
+                entry.saturating_sub(*quantity)
+            };
+        }
+        let mut held_by_symbol: BTreeMap<String, i64> = BTreeMap::new();
+        for book in &books {
+            for position in &book.positions {
+                let entry = held_by_symbol.entry(position.symbol.clone()).or_insert(0);
+                *entry = entry.saturating_add(position.quantity);
+            }
+        }
+        for (symbol, held) in &held_by_symbol {
+            let expected = ledger.get(symbol).copied().unwrap_or(0);
+            if expected != *held {
+                out.push(LedgerInconsistency {
+                    kind: "position_mismatch".into(),
+                    stored: *held,
+                    rebuilt: expected,
+                    subject: symbol.clone(),
+                });
+            }
+        }
+        // A symbol the ledger still holds but no book does is a lost position:
+        // its cost was paid and nothing can sell it.
+        for (symbol, quantity) in &ledger {
+            if *quantity != 0 && !held_by_symbol.contains_key(symbol) {
+                out.push(LedgerInconsistency {
+                    kind: "position_missing".into(),
+                    stored: 0,
+                    rebuilt: *quantity,
+                    subject: symbol.clone(),
+                });
+            }
+        }
+        Ok(out)
+    }
+}
+
+
 /// Maximum points returned by the equity curve.
 ///
 /// `equity_point` is ledger history and is never pruned. At 80 rounds a day the

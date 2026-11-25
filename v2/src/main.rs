@@ -1256,6 +1256,22 @@ async fn live_account(State(state): State<LiveAppState>) -> LiveApiResult {
     live_response(db.account_view().map_err(live_api_error)?)
 }
 
+/// Replay the ledger and report any drift. Read-only by design.
+///
+/// A drift has a cause, and an automatic repair would move real equity on a
+/// guess: the first version of this endpoint voided twelve healthy fills and
+/// then recomputed cash from a history it had just edited. Reporting is the
+/// honest behaviour; the operator decides what to do with what it finds.
+async fn live_reconcile(State(state): State<LiveAppState>) -> LiveApiResult {
+    let db = state.reader.lock().await;
+    let issues = db.reconcile().map_err(live_api_error)?;
+    live_response(json!({
+        "ok": issues.is_empty(),
+        "checked": ["cash", "slot_cash_total", "positions"],
+        "issues": issues,
+    }))
+}
+
 async fn live_round(
     State(state): State<LiveAppState>,
     Json(request): Json<RunRoundRequest>,
@@ -1519,6 +1535,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_state(state);
     let live_routes = Router::new()
         .route("/v2/live/account", get(live_account).post(live_create_account))
+        .route("/v2/live/reconcile", get(live_reconcile))
         .route("/v2/live/round", post(live_round))
         .route("/v2/live/rounds", get(live_rounds))
         .route("/v2/live/decisions", get(live_decisions))
