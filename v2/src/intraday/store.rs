@@ -1664,6 +1664,29 @@ fn run_round_tx(
                 "round_day_out_of_order: {day} is older than the rolled day"
             )));
         }
+        // A day that jumps far ahead is worse than one that lags: accepting it
+        // promotes every holding to sellable (breaking T+1 for a round), and
+        // from then on every real round looks "older than the rolled day" and
+        // is refused -- the account stops trading permanently with no way back
+        // but hand-editing the table. The kernel has no calendar, so the bound
+        // is calendar days, wide enough for the longest exchange holiday
+        // (Spring Festival, 9 days) and narrow enough to reject a stray 2027
+        // timestamp while it is still cheap to notice.
+        const MAX_DAY_JUMP: i64 = 12;
+        if let Some(latest) = newest.as_deref()
+            && day.as_str() > latest
+        {
+            let jumped = day
+                .parse::<NaiveDate>()
+                .ok()
+                .zip(latest.parse::<NaiveDate>().ok())
+                .is_none_or(|(ahead, behind)| (ahead - behind).num_days() > MAX_DAY_JUMP);
+            if jumped {
+                return Err(IntradayError::Rules(format!(
+                    "round_day_jumps_ahead: {day} is more than {MAX_DAY_JUMP} days past {latest}"
+                )));
+            }
+        }
         if already.is_none() {
             transaction.execute(
                 "UPDATE position SET sellable_quantity=quantity, updated_at=? WHERE quantity>0",
@@ -2309,7 +2332,13 @@ fn execute_signals(
             })
             .unwrap_or(0);
         let available = if let Some(target_bps) = deep_target_bps {
-            // Deep AI mode: AI sets target position weight; Rust enforces cash & full-market sentiment circuit breaker.
+            // Deep mode lets the model choose the weight, but the slot's own
+            // per-name ceiling still applies. Without this cap a single answer
+            // of `target_weight_bps: 10000` put an entire slot into one stock
+            // while the console still advertised a 15%/30% single-name limit:
+            // the documented risk profile was silently suspended, and the
+            // position-count check above is skipped whenever this branch runs.
+            let target_bps = target_bps.min(single_bps);
             let target_value = slot_equity * target_bps / 10_000;
             let spendable_cash = if full_market_round {
                 (books[index].cash_cents - sentiment_cash_floor).max(0)

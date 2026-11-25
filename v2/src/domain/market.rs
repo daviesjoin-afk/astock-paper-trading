@@ -552,6 +552,9 @@ impl PriceSet {
                 tradable: row.tradable,
                 tradeability: super::tradeability(
                     &row.symbol,
+                    // A bar row carries no name, so the board prefix decides
+                    // the band: no ST knowledge at this layer.
+                    None,
                     row.prev_close_cents,
                     row.open_cents,
                     row.high_cents,

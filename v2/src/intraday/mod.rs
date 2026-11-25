@@ -193,7 +193,7 @@ impl Quote {
         if let Some(limit) = self.limit_up_cents.filter(|value| *value > 0) {
             return limit;
         }
-        let bps = daily_limit_bps(&self.symbol);
+        let bps = daily_limit_bps_for(&self.symbol, self.name.as_deref());
         self.prev_close_cents + self.prev_close_cents.saturating_mul(bps) / BPS
     }
 
@@ -201,7 +201,7 @@ impl Quote {
         if let Some(limit) = self.limit_down_cents.filter(|value| *value > 0) {
             return limit;
         }
-        let bps = daily_limit_bps(&self.symbol);
+        let bps = daily_limit_bps_for(&self.symbol, self.name.as_deref());
         self.prev_close_cents - (self.prev_close_cents.saturating_mul(bps) + BPS - 1) / BPS
     }
 
@@ -253,17 +253,11 @@ impl Quote {
 }
 
 /// 30% Beijing, 20% STAR/ChiNext, 10% main board, in basis points.
-pub fn daily_limit_bps(symbol: &str) -> i64 {
-    let code = symbol.split('.').next().unwrap_or("");
-    let board = symbol.rsplit('.').next().unwrap_or("");
-    let prefix = &code[..code.len().min(3)];
-    match (board, prefix) {
-        ("BJ", _) => 3_000,
-        ("SH", "688") | ("SH", "689") => 2_000,
-        ("SZ", "300") | ("SZ", "301") => 2_000,
-        _ => 1_000,
-    }
-}
+///
+/// One implementation lives in `domain::session`; this re-export keeps the
+/// intraday callers from drifting into a second copy that disagrees about ST
+/// names or panics on a non-ASCII code.
+pub use crate::domain::{daily_limit_bps, daily_limit_bps_for};
 
 /// Commission: max(3 bps, 5 CNY), plus 5 bps stamp duty on sells. All integer
 /// cents; overflow returns a rule error so a bad input cannot wrap cash.

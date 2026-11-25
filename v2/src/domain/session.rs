@@ -28,16 +28,50 @@ impl Tradeability {
 ///
 /// 30% Beijing, 20% ChiNext and STAR, 10% main board. Kept next to the
 /// tradeability rule so a board's limit and the seal test cannot drift apart.
+///
+/// The prefix is taken by *characters*, not bytes: `&code[..3]` split a UTF-8
+/// continuation byte and panicked the whole round on a symbol like "1代.SH",
+/// which is reachable from the round body.
 pub fn daily_limit_bps(symbol: &str) -> i64 {
     let code = symbol.split('.').next().unwrap_or("");
     let board = symbol.rsplit('.').next().unwrap_or("");
-    let prefix = &code[..code.len().min(3)];
-    match (board, prefix) {
+    let prefix: String = code.chars().take(3).collect();
+    match (board, prefix.as_str()) {
         ("BJ", _) => 3_000,
         ("SH", "688") | ("SH", "689") => 2_000,
         ("SZ", "300") | ("SZ", "301") => 2_000,
         _ => 1_000,
     }
+}
+
+/// Daily price limit when the instrument's name is known.
+///
+/// Only a fallback: when the quote carries `limit_up`/`limit_down` those win
+/// outright, and they are the authority — the exchanges have changed the ST
+/// band over time (main-board ST moved from 5% to 10%), so a rule baked into
+/// this function can be stale while a published limit cannot. Measured against
+/// the live feed on 2026-11-25: `*ST顾地` (main board) quoted ±10% and
+/// `*ST开元` (ChiNext) quoted ±20%, i.e. no 5% band in force.
+///
+/// The 5% branch is kept for instruments that report an ST name but no limits,
+/// where assuming the wider band would report a sealed board as open — the
+/// failure that let sells fill into a limit-down with no bids. Erring narrow is
+/// the safe direction: it can only refuse a trade, never invent one.
+pub fn daily_limit_bps_for(symbol: &str, name: Option<&str>) -> i64 {
+    let board_limit = daily_limit_bps(symbol);
+    if board_limit != 1_000 {
+        return board_limit;
+    }
+    let Some(name) = name.map(str::trim) else {
+        return board_limit;
+    };
+    // "ST", "*ST", "SST", "S*ST" -- the marker always leads the short name.
+    if name.starts_with("ST") || name.starts_with("*ST") || name.starts_with("SST")
+        || name.starts_with("S*ST")
+    {
+        return 500;
+    }
+    board_limit
 }
 
 /// Decide from one session's OHLC whether each side could fill.
@@ -52,6 +86,7 @@ pub fn daily_limit_bps(symbol: &str) -> i64 {
 /// stays open rather than inventing a restriction.
 pub fn tradeability(
     symbol: &str,
+    name: Option<&str>,
     prev_close_cents: i64,
     open_cents: i64,
     high_cents: i64,
@@ -63,7 +98,7 @@ pub fn tradeability(
         return Tradeability::OPEN;
     }
     // A-share limits are rounded to the cent, so allow one cent of slack.
-    let limit = daily_limit_bps(symbol);
+    let limit = daily_limit_bps_for(symbol, name);
     let floor = prev_close_cents - (prev_close_cents * limit + 9_999) / 10_000;
     let ceiling = prev_close_cents + (prev_close_cents * limit) / 10_000;
     let single_price = open_cents == high_cents && high_cents == low_cents && low_cents == close_cents;

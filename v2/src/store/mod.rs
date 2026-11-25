@@ -2189,15 +2189,7 @@ impl Bar {
 /// threshold flags every ChiNext limit-up as a corporate action, which is what
 /// it did on 2026-11-11 (34 symbols, nearly all ordinary moves).
 pub fn daily_limit_bps(symbol: &str) -> i64 {
-    let code = symbol.split('.').next().unwrap_or("");
-    let board = symbol.rsplit('.').next().unwrap_or("");
-    let prefix = &code[..code.len().min(3)];
-    match (board, prefix) {
-        ("BJ", _) => 3_000,
-        ("SH", "688") | ("SH", "689") => 2_000,
-        ("SZ", "300") | ("SZ", "301") => 2_000,
-        _ => 1_000,
-    }
+    crate::domain::daily_limit_bps(symbol)
 }
 
 fn read_bar(row: &rusqlite::Row<'_>) -> rusqlite::Result<Bar> {

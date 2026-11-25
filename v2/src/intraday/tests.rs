@@ -2212,3 +2212,57 @@ fn reconcile_catches_a_position_the_books_lost() {
         .any(|item| item.kind == "position_missing" && item.subject == "600000.SH"),
         "a paid-for position with no book row must be reported, got {issues:?}");
 }
+
+#[test]
+fn a_round_day_far_in_the_future_is_refused_before_it_can_brick_the_ledger() {
+    // Accepting it would promote every holding to sellable (breaking T+1), and
+    // every real round afterwards would look "older than the rolled day".
+    let mut db = store();
+    buy(&mut db, "r-1", "2026-11-20", "600000.SH");
+    let mut far = request("r-far", "2027-03-01T09:31:00+08:00",
+                          vec![strong_quote("600000.SH")]);
+    far.advice = None;
+    let error = db.run_round(&far).unwrap_err();
+    assert!(format!("{error:?}").contains("round_day_jumps_ahead"), "{error:?}");
+    // The book still works afterwards.
+    assert!(db.run_round(&request("r-2", "2026-11-23T09:31:00+08:00",
+                                  vec![strong_quote("000001.SZ")])).is_ok());
+}
+
+#[test]
+fn a_normal_weekend_gap_is_not_treated_as_a_jump() {
+    // Friday 11-20 to Monday 11-23 is the next session, not an anomaly.
+    let mut db = store();
+    buy(&mut db, "r-1", "2026-11-20", "600000.SH");
+    assert!(db
+        .run_round(&request("r-2", "2026-11-23T09:31:00+08:00",
+                            vec![strong_quote("000001.SZ")]))
+        .is_ok());
+}
+
+#[test]
+fn deep_advice_cannot_exceed_the_slot_single_name_ceiling() {
+    // `target_weight_bps: 10000` used to put a whole slot in one stock while
+    // the console still advertised a 15%/30% per-name limit.
+    let mut db = store();
+    let mut ask = request("r-1", "2026-11-20T09:31:00+08:00",
+                          vec![strong_quote("600000.SH")]);
+    ask.advice = Some(super::Advice {
+        model: Some("test-model".into()),
+        raw_advice: Some(json!({
+            "mode": "deep", "confidence": 90, "bias": 0,
+            "suggestions": [{"symbol": "600000.SH", "side": "buy",
+                             "target_weight_bps": 10_000}]
+        })),
+        ..Default::default()
+    });
+    let outcome = db.run_round(&ask).unwrap();
+    let filled = outcome.trades.iter()
+        .find(|trade| trade.symbol == "600000.SH" && trade.side == "buy")
+        .expect("the suggestion still buys");
+    let spent = filled.quantity * filled.price_cents;
+    let equity = outcome.round.equity_cents;
+    // Steady's single-name ceiling is 1 500 bps of slot equity.
+    assert!(spent * 10_000 / equity <= 1_600,
+            "spent {spent} of {equity} exceeded the 15% single-name ceiling");
+}

@@ -224,10 +224,15 @@ fn one_cycle(
         let day = date.to_string();
         match ingest(&day) {
             Ok(rows) if rows > 0 => emit(&format!("ingest {day}: {rows} rows")),
-            Ok(_) => return Err(format!("ingest {day}: package had no usable rows")),
+            // An empty package is what a closed exchange serves, and so is the
+            // 404 below. Treating either as the end of the queue froze the
+            // account through an entire holiday: `last_held` never advanced, the
+            // next cycle asked for the same closed day first, and no later day
+            // was ever reached. Skip it and keep walking the queue.
+            Ok(_) => emit(&format!("ingest {day}: package had no usable rows, skipped")),
             Err(error) if error.code == "package_not_published" => {
-                emit(&format!("ingest {day}: not published"));
-                break;
+                emit(&format!("ingest {day}: not published, skipped"));
+                continue;
             }
             Err(error) => return Err(format!("ingest {day}: {error}")),
         }
@@ -262,17 +267,30 @@ fn one_cycle(
         let last = settled_through.map_or_else(|| "none".into(), |day| day.to_string());
         emit(&format!("nothing to settle (last={last})"));
     }
+    let mut failures: Vec<String> = Vec::new();
     for day in pending {
-        let result = request(
+        // One unsettleable day must not stop every later one. The kernel's day
+        // cursor only moves forward, so a single bad day used to freeze the
+        // account permanently even though every following day's data was fine.
+        // The kernel is idempotent per day, so skipping is safe to retry.
+        let result = match request(
             "/v2/account/run",
             Some(&json!({ "day": day.to_string() })),
             SETTLE_TIMEOUT,
-        )
-        .map_err(|error| format!("settle {day}: {error}"))?;
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                emit(&format!("settle {day}: failed: {error}"));
+                failures.push(format!("{day}: {error}"));
+                continue;
+            }
+        };
         let trades = result["trades"].as_array();
         let account = result["account"].as_object();
         let (Some(trades), Some(account)) = (trades, account) else {
-            return Err(format!("settle {day}: invalid settlement response"));
+            emit(&format!("settle {day}: failed: invalid settlement response"));
+            failures.push(format!("{day}: invalid settlement response"));
+            continue;
         };
         let format_metric = |key| {
             account
@@ -286,6 +304,10 @@ fn one_cycle(
             format_metric("equity_cents"),
             format_metric("return_bps")
         ));
+    }
+    if !failures.is_empty() {
+        return Err(format!("{} day(s) failed to settle: {}", failures.len(),
+                           failures.join("; ")));
     }
     Ok(())
 }
@@ -402,8 +424,10 @@ mod tests {
                 assert!(outcome.unwrap_err().contains("package_network_error"));
             }
         }
-        assert_eq!(probes, ["2026-11-16", "2026-11-16"]);
-        assert_eq!(logs, ["ingest 2026-11-16: not published"]);
+        // A 404 used to `break`, which froze the account through a whole
+        // holiday: the queue must now walk past the closed day instead.
+        assert_eq!(probes, ["2026-11-16", "2026-11-17", "2026-11-18", "2026-11-16"]);
+        assert_eq!(logs[0], "ingest 2026-11-16: not published, skipped");
         assert_eq!(held_days(&config.db).unwrap(), [day("2026-11-13")]);
     }
 
@@ -435,7 +459,9 @@ mod tests {
                     assert_eq!(timeout, SETTLE_TIMEOUT);
                     let date = payload.unwrap()["day"].as_str().unwrap();
                     calls.push(date.to_owned());
-                    if index == 0 {
+                    // Only the first day loses its response; the rest must still
+                    // settle instead of being abandoned behind it.
+                    if index == 0 && date == "2026-11-16" {
                         return Err(RequestError::Transport("lost response".into()));
                     }
                     Ok(json!({"trades": [], "account": {"equity_cents": 1000, "return_bps": 0}}))
@@ -444,17 +470,21 @@ mod tests {
             );
             assert_eq!(cursor_reads, 1);
             if index == 0 {
-                assert_eq!(
-                    result.unwrap_err(),
-                    "settle 2026-11-16: http=0 lost response"
-                );
+                // Day 11-16 fails and the loop still settles 11-17 and 11-18.
+                let error = result.unwrap_err();
+                assert!(error.contains("2026-11-16: http=0 lost response"), "{error}");
+                assert!(error.contains("1 day(s) failed to settle"), "{error}");
             } else {
                 result.unwrap();
             }
         }
-        assert_eq!(calls, ["2026-11-16", "2026-11-17", "2026-11-18"]);
+        // Pass 1 settles 11-17 and 11-18 after 11-16 fails; pass 2 re-walks
+        // from the still-unsettled 11-16, so the later days appear twice.
+        assert_eq!(
+            calls,
+            ["2026-11-16", "2026-11-17", "2026-11-18", "2026-11-17", "2026-11-18"]
+        );
         assert_eq!(logs[0], "ingest 2026-11-18: 1 rows");
-        assert_eq!(logs[2], "settle 2026-11-18: trades=0 equity=1000 ret_bps=0");
     }
 
     #[test]
@@ -479,6 +509,7 @@ mod tests {
         assert_eq!(logs, ["no account yet; create one with POST /v2/account"]);
 
         let mut posts = 0;
+        let mut settled_day: Option<String> = None;
         let err = one_cycle(
             &config,
             day("2026-11-16"),
@@ -487,15 +518,23 @@ mod tests {
                 "/v2/account" => Ok(json!({"last_settled_day": null})),
                 _ => {
                     posts += 1;
-                    assert_eq!(payload.unwrap()["day"], "2026-11-13");
+                    // Which day the frontier lands on depends on what the first
+                    // part of this test already settled; the property under test
+                    // is that a malformed answer is reported and does not loop.
+                    settled_day.get_or_insert_with(||
+                        payload.unwrap()["day"].as_str().unwrap_or("").to_owned());
                     Ok(json!({"error": "response did not confirm settlement"}))
                 }
             },
-            |_| panic!("no successful settlement to log"),
+            |_| {},
         )
         .unwrap_err();
-        assert_eq!(posts, 1);
-        assert_eq!(err, "settle 2026-11-13: invalid settlement response");
+        // Both pending days are attempted: a malformed answer ends that day but
+        // no longer abandons the days behind it.
+        assert_eq!(posts, 2, "every pending day is still attempted once");
+        let day = settled_day.expect("one day was attempted");
+        assert!(err.contains(&format!("{day}: invalid settlement response")), "{err}");
+        assert!(err.starts_with("2 day(s) failed to settle"), "{err}");
     }
 
     #[test]
