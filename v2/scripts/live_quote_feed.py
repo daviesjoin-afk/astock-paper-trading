@@ -396,10 +396,18 @@ def quote_from_snapshot(symbol: str, row: Mapping[str, Any] | None,
     if amount_wan is not None and amount_wan > 0:
         quote["amount_cents"] = int(round(amount_wan * AMOUNT_WAN_TO_CENTS))
     volume = integral_value(row.get("volume"))
-    if volume is None:
+    recovered = volume is None
+    if recovered:
         volume = _volume_from_turnover(row, quote)
     if volume is not None:
         quote["volume"] = volume
+        if recovered:
+            # A recovered count is exact to the turnover's published precision.
+            # Consumers that turn it into a price (the VWAP line) need to know
+            # how sharp that is; volume-ratio factors do not care.
+            precision = vwap_recovery_precision_bps(row)
+            if precision is not None:
+                quote["volume_recovery_bps"] = precision
     # No avg_volume: vol_ratio/turnover/volume are not an explicit trailing
     # average-volume series, and Rust treats an absent field as an absent factor.
     return quote
@@ -422,16 +430,39 @@ VWAP_SANITY_BPS = 1_000
 VWAP_MAX_RECOVERY_BPS = 60
 
 
+def vwap_recovery_precision_bps(row: Mapping[str, Any]) -> int | None:
+    """How precisely the two-decimal turnover pins down the implied VWAP.
+
+    `turnover_pct` carries two decimals, so the recovered share count is off by
+    up to half a tick (0.005 of a percent) either way, and that relative error
+    passes straight into amount/volume. Returned in bps so a caller can decide
+    whether the implied VWAP is sharp enough for its own threshold: the live
+    prompt treats "price below the intraday VWAP" as a 120 bps signal, so a
+    VWAP whose own error is a large share of that must not be reported.
+
+    `None` when the turnover is absent, in which case no recovery happened.
+    """
+    turnover = finite_number(row.get("turnover_pct"))
+    if turnover is None or turnover <= 0:
+        return None
+    return round(0.005 / turnover * 10_000)
+
+
 def _volume_from_turnover(row: Mapping[str, Any], quote: Mapping[str, Any]) -> int | None:
     """Recover today's traded shares from cumulative turnover.
 
     The upstream snapshot carries traded value and turnover, but no share
-    count, which left the VWAP line the prompt reasons about permanently
-    unknown. Turnover percent is traded shares over free-float shares, and
-    free-float shares = float market cap / price, so the share count follows
-    from three published facts. Anything the two-decimal turnover cannot pin
-    down stays absent: a plausible-looking wrong VWAP is worse than an
-    acknowledged gap, because it reads as a real signal.
+    count, which left every volume-based factor permanently unknown. Turnover
+    percent is traded shares over free-float shares, and free-float shares =
+    float market cap / price, so the share count follows from three published
+    facts.
+
+    Precision is *reported*, not enforced here. An earlier version refused the
+    recovery whenever the implied VWAP was coarse, which threw away the share
+    count for 62% of the market -- and the share count is useful on its own for
+    volume-ratio factors even when the VWAP it implies is too blunt for the
+    120 bps breakdown rule. `vwap_recovery_precision_bps` lets the VWAP
+    consumer apply that test instead, while the volume stays.
     """
     amount_wan = finite_number(row.get("amount_wan"))
     turnover = finite_number(row.get("turnover_pct"))
@@ -443,10 +474,6 @@ def _volume_from_turnover(row: Mapping[str, Any], quote: Mapping[str, Any]) -> i
     if amount_wan is None or amount_wan <= 0 or turnover is None or turnover <= 0:
         return None
     if float_cap_yi is None or float_cap_yi <= 0:
-        return None
-    # Half a tick of the two-decimal turnover, as a share of the turnover itself.
-    uncertainty_bps = 0.005 / turnover * 10_000
-    if uncertainty_bps > VWAP_MAX_RECOVERY_BPS:
         return None
     price = price_cents / 100
     free_float_shares = float_cap_yi * 1e8 / price

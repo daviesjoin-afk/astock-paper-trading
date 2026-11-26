@@ -82,24 +82,21 @@ class VolumeRecoveryTests(unittest.TestCase):
         quiet = {**self.ROW, "turnover_pct": 0.09, "amount_wan": 337_320.0}
         self.assertNotIn("volume", feed.quote_from_snapshot("600000.SH", quiet))
 
-    def test_recovery_is_kept_only_while_its_error_stays_below_the_signal(self):
-        """0.84% is the last turn that the 60 bps bound admits.
+    def test_a_coarse_recovery_keeps_the_volume_and_reports_its_precision(self):
+        """Volume is useful on its own; only the implied VWAP depends on precision.
 
-        Below it, half a tick of the two-decimal turnover already carries more
-        error than the 120 bps "below the VWAP" rule can tolerate, so the share
-        count -- and with it the VWAP -- stays an acknowledged gap.
+        An earlier version refused the whole recovery whenever the two-decimal
+        turnover could not support a sharp VWAP, which threw away the share
+        count for 62% of the market -- and volume-ratio factors need the count
+        whether or not the VWAP it implies is usable.
         """
-        for turnover, kept in ((0.42, False), (0.83, False),
-                               (0.84, True), (0.98, True), (3.43, True)):
+        for turnover, precise in ((0.09, False), (0.42, False),
+                                  (0.98, True), (3.43, True)):
             row = {**self.ROW, "turnover_pct": turnover,
                    "amount_wan": self.ROW["amount_wan"] * turnover / 0.98}
             quote = feed.quote_from_snapshot("600000.SH", row)
-            self.assertEqual("volume" in quote, kept,
-                             f"turnover {turnover}% precision cannot support "
-                             f"a {feed.VWAP_MAX_RECOVERY_BPS} bps recovery")
-            if kept:
-                self.assertLessEqual(0.005 / turnover * 10_000,
-                                     feed.VWAP_MAX_RECOVERY_BPS, turnover)
+            self.assertIn("volume", quote, f"turnover {turnover}% must still count")
+            self.assertEqual(quote["volume_recovery_bps"] <= 60, precise, turnover)
 
     def test_an_implausible_turnover_price_leaves_volume_unknown(self):
         for broken in ({"turnover_pct": None}, {"float_mcap_yi": None},

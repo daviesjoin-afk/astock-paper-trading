@@ -158,8 +158,15 @@ def ranked_candidates(quotes: Sequence[Mapping[str, Any]], *,
 
         vol = quote.get("volume")
         amt = quote.get("amount_cents")
+        # A volume recovered from a two-decimal turnover carries that rounding
+        # into amount/volume. The 120 bps "below the VWAP" rule cannot resolve
+        # a gap smaller than its own error, so a coarse recovery reports no
+        # VWAP at all rather than a number that looks precise.
+        recovery_bps = quote.get("volume_recovery_bps")
+        precise_enough = not isinstance(recovery_bps, (int, float)) or recovery_bps <= 60
         vwap_dist = None
-        if isinstance(vol, (int, float)) and isinstance(amt, (int, float)) and vol > 0 and amt > 0:
+        if (precise_enough and isinstance(vol, (int, float))
+                and isinstance(amt, (int, float)) and vol > 0 and amt > 0):
             # amount_cents is money, volume is shares, price is cents: the
             # cents cancel, so turnover price = amount / volume in one unit.
             # Scaling either side by 100 produced a fake -9,999 bps gap.
