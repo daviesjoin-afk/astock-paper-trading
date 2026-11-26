@@ -159,6 +159,7 @@ pub fn parse_package(content: &[u8], day: &str) -> Result<Vec<Bar>, IngestError>
 
         let before = rows.len();
         let mut priced = 0;
+        let mut untraded_but_moved = 0;
         let mut seen_codes = std::collections::HashSet::with_capacity(count);
         let mut seen_seqs = vec![false; count];
         for record in cod.chunks_exact(CODE_SIZE) {
@@ -199,8 +200,25 @@ pub fn parse_package(content: &[u8], day: &str) -> Result<Vec<Bar>, IngestError>
                 continue;
             }
             let mut volume = u64::from_le_bytes(block[56..64].try_into().unwrap());
-            let tradable =
-                close > 0.0 && !(volume == 0 && open == 0.0 && high == 0.0 && low == 0.0);
+            // A session is only real if it traded. `close > 0` alone is not
+            // enough: the daily table ended up holding 311 880 rows whose open,
+            // high, low and close were all the same number with volume 0, every
+            // one of them flagged `tradable = 1`. Nothing downstream could tell
+            // them apart from a genuine session, so OHLC-, amplitude- and
+            // volume-based factors were computed on fabricated shape.
+            // Volume is the only honest test of "this session happened". An
+            // equal open/high/low/close is NOT evidence of bad data: a limit-up
+            // seal, a limit-down seal and a thinly traded name all print one
+            // price for the whole session. The daily table did hold 311 880
+            // rows with no volume at all flagged `tradable = 1`, which is what
+            // this guards against.
+            let traded = volume > 0;
+            let tradable = close > 0.0 && traded;
+            if close > 0.0 && !tradable && close != prev {
+                // A halt repeats the previous close; a price that *moved*
+                // without a single traded share did not happen.
+                untraded_but_moved += 1;
+            }
             if !tradable {
                 if prev <= 0.0 {
                     continue;
@@ -232,6 +250,18 @@ pub fn parse_package(content: &[u8], day: &str) -> Result<Vec<Bar>, IngestError>
                 tradable,
                 symbol,
             });
+        }
+        // Before the floor and the empty-result gates: a package made entirely
+        // of untraded price moves has plenty of "priced" rows but no real
+        // sessions, and either of those messages would send the operator
+        // looking at the universe instead of at the data.
+        if priced > 0 && untraded_but_moved * 20 > priced {
+            return Err(IngestError::new(
+                "package_untraded_moves",
+                format!(
+                    "{market}: {untraded_but_moved} of {priced} priced rows moved                      with no traded volume"
+                ),
+            ));
         }
         if priced < floor {
             return Err(IngestError::new(
@@ -713,6 +743,50 @@ pub fn run(args: &[String]) -> i32 {
 mod tests {
     use super::*;
     use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+    #[test]
+    fn a_price_that_moved_with_no_traded_volume_is_not_tradable() {
+        // The daily table held 311 880 rows with a close but no volume, every one
+        // flagged tradable, so OHLC-, amplitude- and volume-based factors were
+        // computed on sessions that never traded. Volume is the only honest test:
+        // a limit seal or a thin name legitimately prints one price all day.
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for (market, floor) in [("sh", 10_000usize), ("sz", 3_000), ("bj", 50)] {
+            let mut cod = vec![0; (floor + 3) * CODE_SIZE];
+            let mut md1 = vec![0; (floor + 3) * BLOCK_SIZE];
+            for (seq, (record, block)) in cod
+                .chunks_exact_mut(CODE_SIZE)
+                .zip(md1.chunks_exact_mut(BLOCK_SIZE))
+                .enumerate()
+            {
+                let code = if seq < 4 { 600_000 + seq } else { 190_000 + seq };
+                record[..6].copy_from_slice(format!("{code:06}").as_bytes());
+                record[32..34].copy_from_slice(&(seq as u16).to_le_bytes());
+                record[40..45].copy_from_slice(b"TEST ");
+                // Every row moves 10.00 -> 10.50 with zero traded volume.
+                for (offset, value) in [(4, 10.0f64), (12, 10.5), (20, 10.6), (28, 10.4),
+                                        (36, 10.5), (72, 12345.67)] {
+                    block[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+                }
+            }
+            let suffix = parse_day(DAY).unwrap().format("%y%m%d");
+            for (extension, bytes) in [("cod", cod), ("md1", md1)] {
+                zip.start_file(format!("{market}{suffix}.{extension}"), options).unwrap();
+                zip.write_all(&bytes).unwrap();
+            }
+        }
+        let package = zip.finish().unwrap().into_inner();
+        // The package is refused; the code may be either gate depending on
+        // which market trips first. What matters is that it never reaches the
+        // table as 10 003 tradable rows.
+        let error = parse_package(&package, DAY).unwrap_err();
+        assert!(
+            error.code == "package_untraded_moves" || error.code == "package_no_stocks",
+            "a package whose prices moved with no shares behind them must be refused, got {}",
+            error.code
+        );
+    }
 
     const DAY: &str = "2022-05-06";
     const KEY: &str = "815770730aed38e151bf944ab6b5fb845379238f096bd48945fd307186ed128d";

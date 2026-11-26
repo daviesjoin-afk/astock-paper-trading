@@ -189,6 +189,15 @@ pub struct Store {
     /// Resource guard for one advance. Tests may lower `max_entries` to prove
     /// the guard rejects before a large window is indexed.
     pub advance_limits: AdvanceLimits,
+    /// Published ex-rights events per symbol, so a bonus issue or a cash
+    /// dividend is not read as a price collapse.
+    ///
+    /// Without it a 10-for-10 bonus halves the price while the position keeps
+    /// its share count: equity reports a fake -50%, the hard stop fires on a
+    /// loss the holder never took, and the "sale" books that loss as realised.
+    /// Empty by default, which is the old behaviour, so a replay can compare
+    /// the adjusted book against the unadjusted one on identical input.
+    pub corporate_actions: crate::domain::AdjustmentBook,
 }
 
 impl Store {
@@ -207,6 +216,7 @@ impl Store {
             klow_filter: false,
             klow_cut_bps: 2_000,
             ai_policy: false,
+            corporate_actions: crate::domain::AdjustmentBook::identity(),
             advance_limits: AdvanceLimits::default(),
         };
         if legacy != 0 || store.schema_version()? != SCHEMA_VERSION {
@@ -235,6 +245,7 @@ impl Store {
             klow_filter: false,
             klow_cut_bps: 2_000,
             ai_policy: false,
+            corporate_actions: crate::domain::AdjustmentBook::identity(),
             advance_limits: AdvanceLimits::default(),
         };
         let legacy: i64 =
@@ -264,6 +275,7 @@ impl Store {
             klow_filter: false,
             klow_cut_bps: 2_000,
             ai_policy: false,
+            corporate_actions: crate::domain::AdjustmentBook::identity(),
             advance_limits: AdvanceLimits::default(),
         };
         store.migrate()?;
@@ -810,6 +822,40 @@ impl Store {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    /// The last unadjusted close strictly before `before_day`, if any.
+    ///
+    /// Used to price an ex-rights event: its factor is relative to the last
+    /// cum-rights close, so a factor built on any other day is wrong. `None`
+    /// when there is no earlier bar -- an event on a symbol's first session
+    /// cannot be priced, and the caller records it as unpriceable rather than
+    /// assuming the event did nothing.
+    pub fn close_before(&self, symbol: &str, before_day: &str) -> StoreResult<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT close_cents FROM bar                  WHERE symbol = ?1 AND adjust='none' AND day < ?2 AND close_cents > 0                  ORDER BY day DESC LIMIT 1",
+                rusqlite::params![symbol, before_day],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Days covered by an official exchange package, as opposed to a snapshot.
+    ///
+    /// The kernel writes `source='live'` bars from the intraday ledger for each
+    /// trading day, so `bar_days()` reports a day as covered within minutes of
+    /// its 15:00 round -- long before the official package exists. A consumer
+    /// asking "do we already have this day" has to mean the official data, or
+    /// it will never fetch what it is looking for.
+    pub fn official_bar_days(&self) -> StoreResult<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT day FROM bar \
+             WHERE adjust='none' AND close_cents>0 AND source <> 'live' ORDER BY day",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     /// Number of symbols with a bar on `day`. Used only for reporting.
     pub fn bar_symbol_count(&self, day: &str) -> StoreResult<i64> {
         Ok(self.conn.query_row(
@@ -1061,7 +1107,7 @@ impl Store {
         let mut processed = Vec::with_capacity(days.len());
         // Build the lookup index once for the whole advance. Rebuilding it per
         // day would re-walk millions of entries on every iteration.
-        let index_set = IndexedPriceSet::new(set);
+        let index_set = IndexedPriceSet::with_adjustments(set, self.corporate_actions.clone());
         let deadline_expired = || deadline.is_some_and(|end| std::time::Instant::now() >= end);
         let cancelled = |predicate: Option<&dyn Fn() -> bool>| {
             predicate.is_some_and(|predicate| !predicate())
@@ -1195,7 +1241,7 @@ impl Store {
         day: &str,
         limit: usize,
     ) -> StoreResult<Vec<crate::domain::ScoredCandidate>> {
-        let index = IndexedPriceSet::new(set);
+        let index = IndexedPriceSet::with_adjustments(set, self.corporate_actions.clone());
         let closes = index.tradable_closes_on(day);
         if closes.is_empty() {
             return Ok(Vec::new());
@@ -1325,7 +1371,7 @@ impl Store {
         // this in a loop, so the index is rebuilt per day -- still far cheaper
         // than the linear scans it replaces, and it keeps `run_day` usable on
         // its own for a single-day settle.
-        let index = IndexedPriceSet::new(set);
+        let index = IndexedPriceSet::with_adjustments(set, self.corporate_actions.clone());
         self.run_day_indexed(spec, &index, day)
     }
 
@@ -2238,6 +2284,44 @@ pub fn price_sets_dir() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("data/price-sets"))
 }
 
+/// Published ex-rights events, keyed by symbol.
+///
+/// Shape: `{"600000.SH": [{"ex_day": "2026-06-20", "cash_per_share_cents": 12,
+/// "bonus_per_ten": 0, "transfer_per_ten": 0}]}`. A missing or empty file is
+/// the old behaviour (no adjustment), never an error: adjustment is an extra
+/// fact, and its absence must not stop a replay.
+///
+/// `prev_close_for` resolves the last cum-rights close from the bars already in
+/// the database, so a factor is only built where the data can support it. An
+/// event that cannot be priced is recorded on the series as unpriceable rather
+/// than assumed to be a factor of one.
+pub fn load_corporate_actions(
+    path: &Path,
+    bars: &Store,
+) -> StoreResult<crate::domain::AdjustmentBook> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(crate::domain::AdjustmentBook::identity());
+        }
+        Err(error) => return Err(StoreError::Integrity(error.to_string())),
+    };
+    let parsed: BTreeMap<String, Vec<crate::domain::CorporateAction>> =
+        serde_json::from_str(&raw)?;
+    let mut series = BTreeMap::new();
+    for (symbol, actions) in parsed {
+        if actions.is_empty() {
+            continue;
+        }
+        // The cum-rights close is the session before the ex-day.
+        let built = crate::domain::AdjustmentSeries::build(&actions, |ex_day| {
+            bars.close_before(&symbol, ex_day).ok().flatten()
+        })?;
+        series.insert(symbol, built);
+    }
+    Ok(crate::domain::AdjustmentBook::new(series))
+}
+
 pub fn load_price_sets(dir: &Path) -> StoreResult<Option<PriceSet>> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -2365,6 +2449,55 @@ mod tests {
         let rows = store.unadjusted_closes_range("2026-11-10", "2026-11-10").unwrap();
         let row = rows.iter().find(|item| item.symbol == "600000.SH").unwrap();
         assert_eq!(row.price_cents, 1_030);
+    }
+
+    #[test]
+    #[test]
+    fn corporate_actions_load_and_price_against_the_prior_close() {
+        // Ten shares at 20.00, then a 10-for-10 bonus: the ex-price is 10.00 and
+        // nothing about the holder's value changed. Without the factor the book
+        // reads -50% and the hard stop fires on a loss that never happened.
+        let mut store = Store::open(":memory:").unwrap();
+        let mut cum = bar("600000.SH", "2026-06-19", 2_000, 1_990);
+        cum.source = "tdx".into();
+        store.upsert_bars(&[cum]).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "astock-actions-{}-{:?}", std::process::id(), std::thread::current().id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("actions.json");
+        std::fs::write(&path, r#"{"600000.SH":[{"ex_day":"2026-06-20",
+            "cash_per_share_cents":0,"bonus_per_ten":10,"transfer_per_ten":0}]}"#).unwrap();
+        let book = load_corporate_actions(&path, &store).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let series = book.for_symbol("600000.SH").expect("the event loaded");
+        assert!(series.is_complete(), "the prior close exists, so it is priceable");
+        // Ex-price 1000 against a prior close of 2000 is a factor of 2.
+        assert_eq!(series.factor_on("2026-06-20"), 20_000);
+    }
+
+    #[test]
+    fn a_missing_actions_file_means_no_adjustment_rather_than_an_error() {
+        let store = Store::open(":memory:").unwrap();
+        let book = load_corporate_actions(std::path::Path::new("/nonexistent/actions.json"),
+                                          &store).unwrap();
+        assert!(book.is_empty());
+    }
+
+    #[test]
+    fn official_bar_days_ignores_live_snapshots() {
+        // The kernel writes `source='live'` bars for every trading day within
+        // minutes of its 15:00 round, so `bar_days()` claims the day is covered
+        // long before the official package exists. Six live sessions
+        // (11-16..11-23) got no official data at all because of this.
+        let mut store = Store::open(":memory:").unwrap();
+        let mut official = bar("600000.SH", "2026-11-13", 1_020, 1_010);
+        official.source = "tdx".into();
+        let mut snapshot = bar("600000.SH", "2026-11-16", 1_030, 1_020);
+        snapshot.source = "live".into();
+        store.upsert_bars(&[official, snapshot]).unwrap();
+        assert_eq!(store.bar_days().unwrap(), ["2026-11-13", "2026-11-16"]);
+        assert_eq!(store.official_bar_days().unwrap(), ["2026-11-13"],
+                   "a live snapshot is not official coverage");
     }
 
     #[test]

@@ -137,10 +137,25 @@ fn iso_day(day: &str) -> Result<NaiveDate, String> {
 }
 
 fn held_days(db: &Path) -> Result<Vec<NaiveDate>, String> {
+    // Only official rows count as "we have this day". The kernel continuously
+    // writes `source='live'` bars from the intraday ledger, so by 15:00 every
+    // trading day looks held; the daemon then skipped the official package for
+    // it entirely and settled on ~5 200 intraday snapshots pretending to be the
+    // whole market. Measured on the live book: 11-16..11-23 were `live`-only,
+    // six sessions with no official data at all.
     let days = Store::open_read_only(db)
-        .and_then(|store| store.bar_days())
+        .and_then(|store| store.official_bar_days())
         .map_err(|error| format!("read bar days from {}: {error}", db.display()))?;
-    days.iter().map(|day| iso_day(day)).collect()
+    // A stray malformed day must not stop the whole cycle: skip it and say so
+    // rather than failing every ingest and settlement behind it.
+    let mut out = Vec::new();
+    for day in &days {
+        match iso_day(day) {
+            Ok(date) => out.push(date),
+            Err(_) => eprintln!("ignoring unusable bar day {day:?}"),
+        }
+    }
+    Ok(out)
 }
 
 fn candidate_days(

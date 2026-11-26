@@ -355,17 +355,30 @@ impl Row {
         if let Some(cents) = amount.and_then(|number| positive_units(number, 1_000_000.0)) {
             quote["amount_cents"] = json!(cents);
         }
-        // Tencent reports hands, while the kernel uses whole shares.
-        let volume = self
-            .field(6)
-            .parse::<i64>()
-            .ok()
-            .and_then(|hands| hands.checked_mul(100));
+        // Tencent reports lots for most boards but shares for STAR (688/689),
+        // so multiplying unconditionally made every STAR volume 100x too large,
+        // and that number flowed into the stored bar and every volume-based
+        // factor. The Python source this file mirrors has always branched here
+        // ("a known 100x trap"); this is the second time the Rust side has had
+        // to be corrected for it.
+        let volume = self.field(6).parse::<i64>().ok().and_then(|reported| {
+            if is_star_board(symbol) {
+                Some(reported)
+            } else {
+                reported.checked_mul(100)
+            }
+        });
         if let Some(shares) = volume.filter(|shares| *shares > 0) {
             quote["volume"] = json!(shares);
         }
         Some(quote)
     }
+}
+
+/// STAR-market codes report traded volume in shares, not in lots.
+fn is_star_board(symbol: &str) -> bool {
+    let code = symbol.split('.').next().unwrap_or(symbol);
+    code.starts_with("688") || code.starts_with("689")
 }
 
 fn positive_units(number: f64, scale: f64) -> Option<i64> {
@@ -695,4 +708,30 @@ mod tests {
             "tencent_quote batch 2 failed: invalid GB18030 quote response"
         );
     }
+
+#[test]
+fn star_board_volume_is_already_in_shares_and_must_not_be_scaled() {
+    // Tencent reports STAR (688/689) volume in shares; every other board in
+    // lots. Multiplying unconditionally made STAR volume 100x too large, which
+    // reached the stored bar and every volume-based factor.
+    let fixtures = Fixtures::new();
+    let universe = fixtures.write("universe.txt", "688111.SH\n600000.SH\n");
+    let now = || {
+        DateTime::parse_from_rfc3339("2026-11-20T10:03:00+08:00")
+            .unwrap()
+            .to_utc()
+    };
+    let data = [
+        record("sh688111", &[(6, "1234"), (30, "20261120100200")]),
+        record("sh600000", &[(6, "1234"), (30, "20261120100200")]),
+    ]
+    .concat();
+    let fetch = |_: &[String]| Ok(data.clone());
+    let result = snapshot_with(&universe, None, 8, None, now, fetch).unwrap();
+    let quotes = result["quotes"].as_array().unwrap();
+    let star = quotes.iter().find(|q| q["symbol"] == "688111.SH").unwrap();
+    let main = quotes.iter().find(|q| q["symbol"] == "600000.SH").unwrap();
+    assert_eq!(star["volume"], 1_234, "STAR reports shares directly");
+    assert_eq!(main["volume"], 123_400, "other boards report lots");
+}
 }

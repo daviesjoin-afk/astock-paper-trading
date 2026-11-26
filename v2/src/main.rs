@@ -1430,9 +1430,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         store.regime_filter = false;
     }
     store.advance_limits = AdvanceLimits::from_env();
+    // `ASTOCK_CORPORATE_ACTIONS=/path/actions.json` turns ex-rights adjustment
+    // on. Unset keeps the previous behaviour (no adjustment), so the two can be
+    // compared on identical data and an unconfigured host behaves as before.
+    if let Some(path) = env::var_os("ASTOCK_CORPORATE_ACTIONS") {
+        let book = astock_v2::store::load_corporate_actions(std::path::Path::new(&path), &store)
+            .map_err(|error| format!("corporate actions {path:?}: {error:?}"))?;
+        for symbol in book.incomplete_symbols() {
+            eprintln!("corporate actions: {symbol} has an event that cannot be priced");
+        }
+        store.corporate_actions = book;
+    }
     let mut reader = Store::open_read_only(&database).map_err(|error| format!("{error:?}"))?;
     reader.regime_filter = store.regime_filter;
     reader.next_session_fills = store.next_session_fills;
+    reader.corporate_actions = store.corporate_actions.clone();
     let state = AppState {
         writer: Arc::new(Mutex::new(store)),
         reader: Arc::new(Mutex::new(reader)),
