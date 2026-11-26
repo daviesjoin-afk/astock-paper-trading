@@ -178,6 +178,26 @@ fn response<T: serde::Serialize>(value: T) -> ApiResult {
     })
 }
 
+/// Per-day, per-source counts of real versus placeholder sessions.
+///
+/// A separate route on purpose: `/v2/health` is polled every five minutes and
+/// must stay cheap, while this scans the whole bar table. It exists because a
+/// daily table of 90% placeholder rows sat undetected for sixty sessions.
+async fn bar_quality(State(state): State<AppState>) -> ApiResult {
+    let db = state.reader.lock().await;
+    let days = db.bar_quality().map_err(api_error)?;
+    let suspicious: Vec<_> = days
+        .iter()
+        .filter(|day| day.rows > 0 && day.traded * 10 < day.rows)
+        .collect();
+    response(json!({
+        "ok": suspicious.is_empty(),
+        "days": days.len(),
+        "suspicious": suspicious,
+        "note": "a day where under 10% of rows traded is a placeholder package, not a session",
+    }))
+}
+
 async fn health(State(state): State<AppState>) -> ApiResult {
     let db = state.reader.lock().await;
     let version = db.schema_version().map_err(api_error)?;
@@ -1534,6 +1554,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/v2/market/days", get(bar_days))
         .route("/v2/market/bars", get(bars))
         .route("/v2/market/gaps", get(bar_gaps))
+        .route("/v2/market/bar-quality", get(bar_quality))
         .route("/v2/market/bars/{symbol}", get(symbol_bars))
         .route("/v2/market/settlement-preview", get(settlement_preview))
         .route("/v2/market/regime", get(market_regime))

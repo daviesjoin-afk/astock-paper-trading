@@ -840,6 +840,29 @@ impl Store {
             .optional()?)
     }
 
+    /// How much of the stored daily table is a real session rather than a
+    /// placeholder row.
+    ///
+    /// The table held 311 880 rows whose open, high, low and close were the
+    /// same number with no volume, all of them flagged tradable, and nothing
+    /// noticed for sixty sessions. This is the query that would have said so:
+    /// a healthy day is almost entirely `with_volume`.
+    pub fn bar_quality(&self) -> StoreResult<Vec<BarQuality>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT day, source, COUNT(*) AS rows,                     SUM(CASE WHEN volume_shares > 0 THEN 1 ELSE 0 END) AS traded,                     SUM(CASE WHEN NOT tradable THEN 1 ELSE 0 END) AS halted              FROM bar GROUP BY day, source ORDER BY day DESC, source",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(BarQuality {
+                day: row.get(0)?,
+                source: row.get(1)?,
+                rows: row.get(2)?,
+                traded: row.get(3)?,
+                halted: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     /// Days covered by an official exchange package, as opposed to a snapshot.
     ///
     /// The kernel writes `source='live'` bars from the intraday ledger for each
@@ -2282,6 +2305,18 @@ pub fn price_sets_dir() -> PathBuf {
     std::env::var("ASTOCK_PRICE_SETS_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("data/price-sets"))
+}
+
+/// Per-day, per-source counts of real versus placeholder sessions.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct BarQuality {
+    pub day: String,
+    pub source: String,
+    pub rows: i64,
+    /// Rows with traded volume, i.e. a session that actually happened.
+    pub traded: i64,
+    /// Rows explicitly flagged non-tradable (a halt).
+    pub halted: i64,
 }
 
 /// Published ex-rights events, keyed by symbol.
