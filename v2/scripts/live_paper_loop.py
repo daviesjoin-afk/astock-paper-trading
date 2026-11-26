@@ -787,13 +787,22 @@ def refresh_resident_block(path: str | None, ledger_db: str | None,
         return load_resident_block(path)
 
 
-AI_DEADLINE_SECS = 26.0
+AI_DEADLINE_SECS = 45.0
 """Wall-clock ceiling for one advice request.
 
-The kernel clamps its own provider timeout to 25s, so a healthy call answers
-well inside this bound. The ceiling exists for the failure mode the kernel
-cannot see: connect() to a dead host sitting in SYN-SENT, where no per-socket
-timer fires and the round would otherwise wait far longer than any budget.
+This bound has to cover the kernel's *whole* attempt sequence, not one HTTP
+call: the kernel tries twice (a direct-JSON request with reasoning off, then a
+reasoning request with a larger cap) at `ai_timeout_secs` each. Those two
+settings spent a day disagreeing -- the kernel was configured for 60s per
+attempt, so it could run for 120s while this deadline gave up at 26s, and every
+round logged `settings_deadline_exceeded` with a perfectly healthy provider.
+`ai_timeout_secs` is 20, so two attempts fit inside this ceiling. The earlier
+26s ceiling could not cover even one attempt that ran to its own limit, so every
+round gave up while the kernel was still waiting on a healthy provider.
+
+The ceiling also exists for the failure mode the kernel cannot see: connect() to
+a dead host sitting in SYN-SENT, where no per-socket timer fires and the round
+would otherwise wait far longer than any budget.
 """
 
 NEWS_DEADLINE_SECS = 20.0
