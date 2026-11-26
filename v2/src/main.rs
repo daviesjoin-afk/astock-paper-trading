@@ -28,7 +28,7 @@ struct SettingsAppState {
     runtime: Arc<Mutex<DaemonRuntimeStatus>>,
 }
 use axum::{
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -1566,10 +1566,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/v2/research/run", post(run_research))
         .route("/v2/market/observation", get(market_observation))
         .with_state(state);
+    // A round carries ~5 200 quotes plus the model's full answer; axum's
+    // default JSON limit is 2 MB and a round with a long AI reply crossed it,
+    // so a whole round was rejected with 413 *after* the LLM call had been
+    // paid for. 16 MB is far above any legitimate round and still bounded.
+    const ROUND_BODY_LIMIT: usize = 16 * 1024 * 1024;
     let live_routes = Router::new()
         .route("/v2/live/account", get(live_account).post(live_create_account))
         .route("/v2/live/reconcile", get(live_reconcile))
-        .route("/v2/live/round", post(live_round))
+        .route(
+            "/v2/live/round",
+            post(live_round).layer(DefaultBodyLimit::max(ROUND_BODY_LIMIT)),
+        )
         .route("/v2/live/rounds", get(live_rounds))
         .route("/v2/live/decisions", get(live_decisions))
         .route("/v2/live/trades", get(live_trades))
