@@ -1342,6 +1342,7 @@ impl IntradayStore {
                 limit_down_cents: row.get(8)?,
                 volume: row.get(9)?,
                 avg_volume: None,
+                volume_recovery_bps: None,
                 amount_cents: row.get(10)?,
                 tradable: Some(true),
                 trailing_closes: Vec::new(),

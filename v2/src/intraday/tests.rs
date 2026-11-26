@@ -29,6 +29,7 @@ fn quote(symbol: &str, price: i64, prev: i64) -> Quote {
         volume: Some(200_000),
         amount_cents: Some(price * 200_000),
         avg_volume: Some(100_000),
+        volume_recovery_bps: None,
         trailing_closes: Vec::new(),
         tradable: Some(true),
     }
@@ -566,6 +567,7 @@ fn cash_never_goes_negative_and_a_missing_price_never_becomes_prev_close() {
         volume: Some(1_000_000),
         amount_cents: None,
         avg_volume: Some(100_000),
+        volume_recovery_bps: None,
         trailing_closes: vec![100_000_000; 6],
         tradable: Some(true),
     };

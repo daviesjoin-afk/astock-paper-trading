@@ -148,6 +148,12 @@ pub struct Quote {
     /// No value means the volume-ratio factor is omitted, not zero.
     #[serde(default)]
     pub avg_volume: Option<i64>,
+    /// How precisely a volume recovered from a two-decimal turnover pins down
+    /// the implied VWAP, in bps. Sent by the feed, never used for sizing: it
+    /// exists so the VWAP consumer can withhold a number whose own rounding
+    /// error is larger than the rule it feeds.
+    #[serde(default)]
+    pub volume_recovery_bps: Option<i64>,
     /// Optional trailing daily closes, oldest first, from an explicit historical
     /// source. Short or absent history restricts the score to snapshot factors.
     #[serde(default)]

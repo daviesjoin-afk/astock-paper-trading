@@ -1223,6 +1223,7 @@ mod tests {
             volume: Some(110_000),
             amount_cents: Some(113_300_000),
             avg_volume: Some(100_000),
+            volume_recovery_bps: None,
             trailing_closes: Vec::new(),
             tradable: Some(true),
         };
