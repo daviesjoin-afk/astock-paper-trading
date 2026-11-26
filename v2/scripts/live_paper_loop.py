@@ -190,8 +190,23 @@ def http_json(url: str, payload: Mapping[str, Any] | None = None, *,
         url, data=data,
         headers={"Content-Type": "application/json"} if data else {},
         method="POST" if data else "GET")
-    with opener(request, timeout=timeout) as response:
-        body = response.read()
+    try:
+        with opener(request, timeout=timeout) as response:
+            body = response.read()
+    except urllib.error.HTTPError as error:
+        # Keep the kernel's own explanation. It was thrown away once and a whole
+        # session went by seeing only "HTTP Error 422" -- while the body said
+        # exactly which field was rejected.
+        detail = ""
+        try:
+            detail = error.read().decode("utf-8", "replace")[:400]
+        except Exception:  # noqa: BLE001 - a missing body must not mask the status
+            pass
+        if detail:
+            raise urllib.error.HTTPError(
+                error.url, error.code,
+                f"{error.reason}: {detail}", error.headers, None) from error
+        raise
     return json.loads(body.decode("utf-8"))
 
 
