@@ -24,7 +24,18 @@ RECENT_TRADES = 8
 # the prompt cache, so seeing the whole market costs far less than being blind
 # to it.
 DIGEST_CANDIDATES = 40
-MARKET_TABLE_LIMIT = 6_000
+MARKET_TABLE_LIMIT = 6_000  # how many symbols are ranked before the cut
+MARKET_TABLE_HEAD = 400
+
+# The prompt tells the model to block a name at `bull_trap_risk >= 30`; those
+# names are appended to the table so it can act on the rule it was given.
+BULL_TRAP_BLOCK_RISK = 30
+"""Rows actually sent: the strongest `MARKET_TABLE_HEAD` by rank.
+
+Measured on the live feed, one row is ~42 bytes. 400 rows is ~17 KB, a
+thirtieth of the 215 KB the full 5 217-row table cost, and the token
+saving is what keeps the provider's account pool out of cooldown.
+"""
 # How many held positions to describe by symbol (with live P&L).
 DIGEST_POSITIONS = 12
 
@@ -381,10 +392,21 @@ def build_slot_candidates(quotes: Sequence[Mapping[str, Any]], *, limit: int = 3
             aggr_pool.append((mom * 0.6 + trend * 0.4 - trap_risk * 2.0, item))
     steady_pool.sort(key=lambda x: x[0], reverse=True)
     aggr_pool.sort(key=lambda x: x[0], reverse=True)
-    return {
-        "steady": [row for _, row in steady_pool[:limit]],
-        "aggressive": [row for _, row in aggr_pool[:limit]],
-    }
+    # The rows are already in `market_table`, so a pool only needs to name them
+    # and say why each one qualified. Sending the full dicts again repeated the
+    # same 400 symbols a third time and cost more than the table itself.
+    def brief(pool: list[tuple[float, dict[str, Any]]]) -> list[dict[str, Any]]:
+        return [
+            {
+                "symbol": row.get("symbol"),
+                "momentum_bps": row.get("momentum_bps"),
+                "position_in_range_bps": row.get("position_in_range_bps"),
+                "bull_trap_risk": row.get("bull_trap_risk"),
+            }
+            for _, row in pool[:limit]
+        ]
+
+    return {"steady": brief(steady_pool), "aggressive": brief(aggr_pool)}
 
 
 def extract_bull_trap_lessons(
@@ -448,20 +470,43 @@ MARKET_TABLE_COLUMNS = (
 
 
 def market_table(quotes: Sequence[Mapping[str, Any]], *,
-                 limit: int = MARKET_TABLE_LIMIT) -> dict[str, Any]:
-    """Every tradable symbol as one compact integer row, strongest first.
+                 limit: int = MARKET_TABLE_LIMIT,
+                 keep: Sequence[str] = ()) -> dict[str, Any]:
+    """The names worth reading, strongest first, as one compact integer row each.
 
-    Coding the columns once keeps a full-market view inside a fraction of the
-    window instead of repeating keys 5,210 times. Null means unknown; a symbol
-    missing a previous close is absent rather than scored on a fake zero, so the
-    model cannot mistake an unreported price for a flat one.
+    Coding the columns once keeps a few hundred rows inside a small fraction of
+    the window instead of repeating keys 5 200 times. Null means unknown; a
+    symbol missing a previous close is absent rather than scored on a fake zero,
+    so the model cannot mistake an unreported price for a flat one.
+
+    The table used to carry every tradable symbol. That was 88% of a 244 KB
+    payload -- 215 KB of rows, ~81k tokens by the provider's count -- and the
+    token burn put the upstream account pool into rate-limit cooldown from
+    2026-11-24, silently removing the AI from most rounds. A ranked head plus
+    the names the deterministic rules already flag gives the model the same
+    decisions to make on 1/30th of the input.
+
+    `keep` is how holdings and rule-flagged names join: they are the rows the
+    model must still see even when their momentum rank is low.
     """
+    ranked = ranked_candidates(quotes, limit=limit)
+    wanted = {symbol.upper() for symbol in keep if symbol}
+    head = ranked[:min(limit, MARKET_TABLE_HEAD)]
+    seen = {item.get("symbol") for item in head}
+    # Appended, not re-sorted: the head keeps its "strongest first" meaning and
+    # the extra rows are clearly the ones included by exception.
+    extra = [item for item in ranked
+             if item.get("symbol") in wanted and item.get("symbol") not in seen]
     rows = [[item.get(column) for column in MARKET_TABLE_COLUMNS]
-            for item in ranked_candidates(quotes, limit=limit)]
+            for item in head + extra]
     return {
         "cols": list(MARKET_TABLE_COLUMNS),
         "rows": rows,
-        "note": "全市场可交易标的，按动量降序；null 表示该字段未知。",
+        "ranked_rows": len(head),
+        "appended_rows": len(extra),
+        "total_symbols": len(ranked),
+        "note": ("按动量降序的前 %d 名，其后是持仓与已被硬规则标记的标的；"
+                 "null 表示该字段未知。全市场共 %d 只。" % (len(head), len(ranked))),
     }
 
 
@@ -517,10 +562,16 @@ def market_digest(snapshot: Mapping[str, Any], *, account: Any,
                     "reason": item.get("reason"),
                 })
     held = held_positions(account, quotes)
+    # A held name must stay visible even when its momentum rank is poor: the
+    # model is asked for exits and adds on those, and a rule-flagged name is
+    # exactly what the prompt tells it to write into blocked_symbols.
+    keep = [item.get("symbol") for item in held if isinstance(item, Mapping)]
+    keep += [item.get("symbol") for item in ranked_candidates(quotes)
+             if (item.get("bull_trap_risk") or 0) >= BULL_TRAP_BLOCK_RISK]
     return {
         "quote_time": snapshot.get("quote_time"),
         "quote_time_estimated": bool(snapshot.get("quote_time_estimated")),
-        "market_table": market_table(quotes),
+        "market_table": market_table(quotes, keep=[s for s in keep if s]),
         "sample_count": len(quotes),
         "change_distribution": {"up": up, "down": down, "flat": flat},
         "average_amplitude_bps": (round(sum(amplitudes) * 10_000 / len(amplitudes))
@@ -528,6 +579,9 @@ def market_digest(snapshot: Mapping[str, Any], *, account: Any,
         "account_as_of_round_id": account.get("as_of_round_id") if isinstance(account, Mapping) else None,
         "slots": slots,
         "held_positions": held,
+        # Only 40 rows, and the model reads them as the shortlist it may act on,
+        # so they keep the fields a decision needs rather than being reduced to
+        # a pointer into `market_table`.
         "ranked_candidates": ranked_candidates(quotes),
         "slot_candidates": build_slot_candidates(quotes),
         "market_sentiment": compute_market_sentiment(quotes),
