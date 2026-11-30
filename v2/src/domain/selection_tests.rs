@@ -20,9 +20,10 @@ fn highest_score_wins_the_last_position_regardless_of_stock_code() {
     let mut policy = SlotPolicy::for_strategy(StrategyId::Steady);
     policy.max_positions = 1;
     let closes = prices(&["000001.SZ", "600000.SH"]);
-    let orders = orders_for_day_in(StrategyId::Steady, &policy, &[],
-        &[signal("000001.SZ", 45), signal("600000.SH", 90)],
-        5_000_000, 5_000_000, &closes, &closes, &[]);
+    let orders = orders_for_day_in(StrategyId::Steady,
+        &policy,
+        SlotState { positions: &[], signals: &[signal("000001.SZ", 45), signal("600000.SH", 90)], sellable: &[], cash_cents: 5_000_000 },
+        5_000_000, PriceMaps::same(&closes));
     assert_eq!(orders.len(), 1);
     assert_eq!(orders[0].symbol, "600000.SH");
 }
@@ -34,11 +35,15 @@ fn equal_scores_use_symbol_ties_and_ignore_input_permutations() {
     let closes = prices(&["000001.SZ", "600000.SH", "300750.SZ"]);
     let signals = vec![signal("600000.SH", 80), signal("300750.SZ", 70),
         signal("000001.SZ", 80)];
-    let first = orders_for_day_in(StrategyId::Steady, &policy, &[], &signals,
-        5_000_000, 5_000_000, &closes, &closes, &[]);
+    let first = orders_for_day_in(StrategyId::Steady,
+        &policy,
+        SlotState { positions: &[], signals: &signals, sellable: &[], cash_cents: 5_000_000 },
+        5_000_000, PriceMaps::same(&closes));
     let reverse: Vec<_> = signals.into_iter().rev().collect();
-    let second = orders_for_day_in(StrategyId::Steady, &policy, &[], &reverse,
-        5_000_000, 5_000_000, &closes, &closes, &[]);
+    let second = orders_for_day_in(StrategyId::Steady,
+        &policy,
+        SlotState { positions: &[], signals: &reverse, sellable: &[], cash_cents: 5_000_000 },
+        5_000_000, PriceMaps::same(&closes));
     assert_eq!(first, second);
     assert_eq!(first.iter().map(|order| order.symbol.as_str()).collect::<Vec<_>>(),
         ["000001.SZ", "600000.SH"]);
@@ -51,10 +56,11 @@ fn an_existing_position_does_not_consume_other_symbols_targets() {
     let fees = fees_cents("buy", 700_000);
     apply_buy(&mut held, "600000.SH", 700, 1_000, fees, "2026-11-10").unwrap();
     let closes = prices(&["600000.SH", "000001.SZ", "300750.SZ", "600001.SH"]);
-    let orders = orders_for_day_in(StrategyId::Steady, &policy, &held.positions,
-        &[signal("600000.SH", 100), signal("000001.SZ", 90),
-          signal("300750.SZ", 80), signal("600001.SH", 70)],
-        5_000_000, held.cash_cents, &closes, &closes, &held.sellable);
+    let orders = orders_for_day_in(StrategyId::Steady,
+        &policy,
+        SlotState { positions: &held.positions, signals: &[signal("600000.SH", 100), signal("000001.SZ", 90),
+          signal("300750.SZ", 80), signal("600001.SH", 70)], sellable: &held.sellable, cash_cents: held.cash_cents },
+        5_000_000, PriceMaps::same(&closes));
     assert_eq!(orders.len(), 2);
     assert_eq!(orders[0].symbol, "000001.SZ");
     assert_eq!(orders[1].symbol, "300750.SZ");
@@ -75,10 +81,11 @@ fn halted_holdings_still_occupy_the_total_budget_and_a_position() {
     let closes = prices(&["000001.SZ", "300750.SZ"]);
     let mut valuations = closes.clone();
     valuations.insert("600000.SH".into(), 4_000);
-    let orders = orders_for_day_in(StrategyId::Steady, &policy, &held.positions,
-        &[signal("000001.SZ", 90), signal("300750.SZ", 80),
-          signal("600000.SH", -100)],
-        5_000_000, held.cash_cents, &closes, &valuations, &held.sellable);
+    let orders = orders_for_day_in(StrategyId::Steady,
+        &policy,
+        SlotState { positions: &held.positions, signals: &[signal("000001.SZ", 90), signal("300750.SZ", 80),
+          signal("600000.SH", -100)], sellable: &held.sellable, cash_cents: held.cash_cents },
+        5_000_000, PriceMaps { fill: &closes, trigger: &closes, valuation: &valuations });
     assert_eq!(orders.len(), 1);
     assert_eq!((orders[0].symbol.as_str(), orders[0].side.as_str(), orders[0].quantity),
         ("000001.SZ", "buy", 400));
@@ -92,9 +99,10 @@ fn halted_holdings_still_occupy_the_total_budget_and_a_position() {
 fn pending_buys_respect_actual_cash_commission_floor_and_whole_lots() {
     let policy = SlotPolicy::for_strategy(StrategyId::Steady);
     let closes = prices(&["000001.SZ", "600000.SH", "300750.SZ"]);
-    let orders = orders_for_day_in(StrategyId::Steady, &policy, &[],
-        &[signal("000001.SZ", 90), signal("600000.SH", 80), signal("300750.SZ", 70)],
-        5_000_000, 850_000, &closes, &closes, &[]);
+    let orders = orders_for_day_in(StrategyId::Steady,
+        &policy,
+        SlotState { positions: &[], signals: &[signal("000001.SZ", 90), signal("600000.SH", 80), signal("300750.SZ", 70)], sellable: &[], cash_cents: 850_000 },
+        5_000_000, PriceMaps::same(&closes));
     assert_eq!(orders.len(), 1);
     assert_eq!(orders[0].quantity, 300);
     let total_cost: i64 = orders.iter().map(|order| {
@@ -125,12 +133,16 @@ fn a_next_session_stop_triggers_on_the_prior_close_not_the_fill_price() {
     let trigger = BTreeMap::from([("600000.SH".to_string(), 8_800)]);
     let signals = [signal("600000.SH", 0)];
 
-    let same_close = orders_for_day_in_split(StrategyId::Steady, &policy, &book.positions,
-        &signals, 5_000_000, book.cash_cents, &fill, &fill, &fill, &book.sellable);
+    let same_close = orders_for_day_in_split(StrategyId::Steady,
+        &policy,
+        SlotState { positions: &book.positions, signals: &signals, sellable: &book.sellable, cash_cents: book.cash_cents },
+        5_000_000, PriceMaps::same(&fill));
     assert!(same_close.is_empty(), "the same-close book sees no loss: {same_close:?}");
 
-    let next_session = orders_for_day_in_split(StrategyId::Steady, &policy, &book.positions,
-        &signals, 5_000_000, book.cash_cents, &fill, &trigger, &fill, &book.sellable);
+    let next_session = orders_for_day_in_split(StrategyId::Steady,
+        &policy,
+        SlotState { positions: &book.positions, signals: &signals, sellable: &book.sellable, cash_cents: book.cash_cents },
+        5_000_000, PriceMaps { fill: &fill, trigger: &trigger, valuation: &fill });
     assert_eq!(next_session.len(), 1);
     assert_eq!((next_session[0].side.as_str(), next_session[0].quantity), ("sell", 1_000));
 }
@@ -142,17 +154,20 @@ fn a_next_session_buy_is_priced_by_the_fill_map_not_the_decision_map() {
     let policy = SlotPolicy::for_strategy(StrategyId::Steady);
     let decision = BTreeMap::from([("600000.SH".to_string(), 500)]);
     let fill = BTreeMap::from([("600000.SH".to_string(), 1_000)]);
-    let orders = orders_for_day_in_split(StrategyId::Steady, &policy, &[],
-        &[signal("600000.SH", 90)], 5_000_000, 5_000_000, &fill, &decision, &fill, &[]);
+    let orders = orders_for_day_in_split(StrategyId::Steady,
+        &policy,
+        SlotState { positions: &[], signals: &[signal("600000.SH", 90)], sellable: &[], cash_cents: 5_000_000 },
+        5_000_000, PriceMaps { fill: &fill, trigger: &decision, valuation: &fill });
     assert_eq!(orders.len(), 1);
     assert_eq!(orders[0].quantity, 700, "sized at the fill price, not the stale one");
     assert_eq!(orders[0].quantity * fill["600000.SH"], 700_000);
 
     // A name with no tradable close today cannot be filled, whatever the
     // decision map says about yesterday.
-    let blocked = orders_for_day_in_split(StrategyId::Steady, &policy, &[],
-        &[signal("600000.SH", 90)], 5_000_000, 5_000_000,
-        &BTreeMap::new(), &decision, &BTreeMap::new(), &[]);
+    let blocked = orders_for_day_in_split(StrategyId::Steady,
+        &policy,
+        SlotState { positions: &[], signals: &[signal("600000.SH", 90)], sellable: &[], cash_cents: 5_000_000 },
+        5_000_000, PriceMaps { fill: &BTreeMap::new(), trigger: &decision, valuation: &BTreeMap::new() });
     assert!(blocked.is_empty(), "a halt must not be filled at a stale price");
 }
 
@@ -161,9 +176,10 @@ fn a_repeated_symbol_cannot_take_two_per_symbol_slots() {
     let mut policy = SlotPolicy::for_strategy(StrategyId::Steady);
     policy.max_positions = 3;
     let closes = prices(&["000001.SZ", "600000.SH"]);
-    let orders = orders_for_day_in(StrategyId::Steady, &policy, &[],
-        &[signal("000001.SZ", 90), signal("000001.SZ", 90), signal("600000.SH", 80)],
-        5_000_000, 5_000_000, &closes, &closes, &[]);
+    let orders = orders_for_day_in(StrategyId::Steady,
+        &policy,
+        SlotState { positions: &[], signals: &[signal("000001.SZ", 90), signal("000001.SZ", 90), signal("600000.SH", 80)], sellable: &[], cash_cents: 5_000_000 },
+        5_000_000, PriceMaps::same(&closes));
     assert_eq!(orders.iter().filter(|order| order.symbol == "000001.SZ").count(), 1);
     assert_eq!(orders.len(), 2);
     let per_symbol: i64 = orders.iter().filter(|order| order.symbol == "000001.SZ")
@@ -185,9 +201,10 @@ fn exits_do_not_pre_spend_sale_proceeds_or_free_a_position_early() {
     // pending sale to open the candidate before that sale has executed.
     for (max_positions, cash) in [(1, held.cash_cents), (3, 500_000)] {
         policy.max_positions = max_positions;
-        let orders = orders_for_day_in(StrategyId::Steady, &policy, &held.positions,
-            &[signal("000001.SZ", 90), signal("600000.SH", -100)],
-            5_000_000, cash, &closes, &closes, &held.sellable);
+        let orders = orders_for_day_in(StrategyId::Steady,
+        &policy,
+        SlotState { positions: &held.positions, signals: &[signal("000001.SZ", 90), signal("600000.SH", -100)], sellable: &held.sellable, cash_cents: cash },
+        5_000_000, PriceMaps::same(&closes));
         assert_eq!(orders.len(), 1, "position limit {max_positions}, cash {cash}");
         assert_eq!(orders[0].side, "sell");
         assert_eq!(orders[0].symbol, "600000.SH");
@@ -205,14 +222,14 @@ fn a_stronger_score_gets_a_larger_share_of_its_target() {
     policy.score_tiers = vec![(96, 20_000), (0, 10_000)];
     let closes = prices(&["600000.SH"]);
 
-    let strong = orders_for_day_in(
-        StrategyId::Aggressive, &policy, &[], &[signal("600000.SH", 98)],
-        5_000_000, 5_000_000, &closes, &closes, &[],
-    );
-    let weak = orders_for_day_in(
-        StrategyId::Aggressive, &policy, &[], &[signal("600000.SH", 70)],
-        5_000_000, 5_000_000, &closes, &closes, &[],
-    );
+    let strong = orders_for_day_in(StrategyId::Aggressive,
+        &policy,
+        SlotState { positions: &[], signals: &[signal("600000.SH", 98)], sellable: &[], cash_cents: 5_000_000 },
+        5_000_000, PriceMaps::same(&closes));
+    let weak = orders_for_day_in(StrategyId::Aggressive,
+        &policy,
+        SlotState { positions: &[], signals: &[signal("600000.SH", 70)], sellable: &[], cash_cents: 5_000_000 },
+        5_000_000, PriceMaps::same(&closes));
     // Whole lots at a 1000 price, with commission: the top tier's 1,500,000
     // fills exactly, while the base tier's 750,000 steps down to 700 shares.
     assert_eq!(strong[0].quantity * closes["600000.SH"], 1_500_000,
@@ -228,10 +245,10 @@ fn an_empty_tier_list_keeps_every_entry_at_the_full_target() {
     policy.max_positions = 3;
     policy.score_tiers = Vec::new();
     let closes = prices(&["600000.SH"]);
-    let orders = orders_for_day_in(
-        StrategyId::Steady, &policy, &[], &[signal("600000.SH", 60)],
-        5_000_000, 5_000_000, &closes, &closes, &[],
-    );
+    let orders = orders_for_day_in(StrategyId::Steady,
+        &policy,
+        SlotState { positions: &[], signals: &[signal("600000.SH", 60)], sellable: &[], cash_cents: 5_000_000 },
+        5_000_000, PriceMaps::same(&closes));
     assert_eq!(orders[0].quantity * closes["600000.SH"], 700_000);
 }
 
@@ -243,9 +260,9 @@ fn the_highest_matching_tier_wins() {
     policy.target_weight_bps = 1_000;
     policy.score_tiers = vec![(96, 30_000), (90, 20_000), (0, 10_000)];
     let closes = prices(&["600000.SH"]);
-    let orders = orders_for_day_in(
-        StrategyId::Aggressive, &policy, &[], &[signal("600000.SH", 97)],
-        5_000_000, 5_000_000, &closes, &closes, &[],
-    );
+    let orders = orders_for_day_in(StrategyId::Aggressive,
+        &policy,
+        SlotState { positions: &[], signals: &[signal("600000.SH", 97)], sellable: &[], cash_cents: 5_000_000 },
+        5_000_000, PriceMaps::same(&closes));
     assert_eq!(orders[0].quantity * closes["600000.SH"], 1_500_000);
 }

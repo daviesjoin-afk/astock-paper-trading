@@ -191,6 +191,59 @@ enum DecisionReadback {
     Summary,
 }
 
+enum SignalInput<'a> {
+    Current,
+    Prior(Option<&'a RunRoundRequest>),
+}
+
+/// How one round is being run, as opposed to what it is being run on.
+///
+/// These four travelled to `run_round_tx` as separate arguments (clippy counted
+/// nine in all), but they are not independent knobs: a research round decides
+/// from the *previous* snapshot, keeps no quote archive of its own, and writes
+/// only the summary it needs, while a live round does none of those. Passing
+/// them one by one let a caller pick combinations no caller ever wants -- a
+/// prior-input round that still archived this round's quotes, a full readback
+/// on a ledger it just declined to write.
+///
+/// They stay as fields rather than collapsing into one enum because two of the
+/// four really are orthogonal (`policy` says which entry rule to test,
+/// `readback` says how much to return) and an enum over their product would
+/// name six variants to express two choices.
+struct RoundMode<'a> {
+    /// The entry rule under test. `Baseline` for every live round.
+    policy: ResearchEntryPolicy,
+    /// Which snapshot the decision reads. Carries its own timer: a `Prior`
+    /// round's quote archive belongs to the round that provided it.
+    input: SignalInput<'a>,
+    /// Whether to persist this round's quote archive and per-decision rows.
+    /// Derived from `input` today, but stated once here instead of being
+    /// re-derived from it at three places inside the round.
+    retain_full_audit: bool,
+    /// How much of the stored result to return.
+    readback: DecisionReadback,
+}
+
+impl<'a> RoundMode<'a> {
+    /// The mode a live round uses: current quotes, full audit, full readback.
+    fn live() -> Self {
+        Self {
+            policy: ResearchEntryPolicy::Baseline,
+            input: SignalInput::Current,
+            retain_full_audit: true,
+            readback: DecisionReadback::Full,
+        }
+    }
+
+    /// The quote list the decision reads, if the mode has one.
+    fn signal_quotes<'b>(&'b self, request: &'b RunRoundRequest) -> Option<&'b [Quote]> {
+        match &self.input {
+            SignalInput::Current => Some(request.quotes.as_slice()),
+            SignalInput::Prior(prior) => prior.map(|round| round.quotes.as_slice()),
+        }
+    }
+}
+
 struct RoundExecution {
     round: RoundSummary,
     decisions: Vec<StoredDecision>,
@@ -324,11 +377,6 @@ pub struct EvolveRequest {
     /// proposal until a separate reviewed implementation exists.
     #[serde(default)]
     pub accept: Option<bool>,
-}
-
-enum SignalInput<'a> {
-    Current,
-    Prior(Option<&'a RunRoundRequest>),
 }
 
 pub struct IntradayStore {
@@ -682,7 +730,8 @@ impl IntradayStore {
     /// are passed to decision scoring and order sizing. Replays return the
     /// stored result without writing any new quote, decision, trade or equity.
     pub fn run_round(&mut self, request: &RunRoundRequest) -> IntradayResult<RoundOutcome> {
-        self.run_with_policy(request, ResearchEntryPolicy::Baseline, SignalInput::Current)
+        self.run_in_mode(request, RoundMode::live())
+            .map(RoundExecution::into_outcome)
     }
 
     /// Execute the same round and write the same full audit, but return only
@@ -693,11 +742,12 @@ impl IntradayStore {
         &mut self,
         request: &RunRoundRequest,
     ) -> IntradayResult<RoundOutcomeSummary> {
-        self.run_with_policy_readback(
+        self.run_in_mode(
             request,
-            ResearchEntryPolicy::Baseline,
-            SignalInput::Current,
-            DecisionReadback::Summary,
+            RoundMode {
+                readback: DecisionReadback::Summary,
+                ..RoundMode::live()
+            },
         )
         .map(RoundExecution::into_summary)
     }
@@ -709,7 +759,14 @@ impl IntradayStore {
         policy: ResearchEntryPolicy,
     ) -> IntradayResult<RoundOutcome> {
         self.validate_research_policy(policy)?;
-        self.run_with_policy(request, policy, SignalInput::Current)
+        self.run_in_mode(
+            request,
+            RoundMode {
+                policy,
+                ..RoundMode::live()
+            },
+        )
+        .map(RoundExecution::into_outcome)
     }
 
     /// Price orders at the next snapshot using only the previous round's
@@ -732,7 +789,19 @@ impl IntradayStore {
                 return Err(IntradayError::Rules("research_requires_later_same_day_execution".into()));
             }
         }
-        self.run_with_policy(request, policy, SignalInput::Prior(prior))
+        self.run_in_mode(
+            request,
+            RoundMode {
+                policy,
+                input: SignalInput::Prior(prior),
+                // A forward round decides from a snapshot another round
+                // already archived. Re-archiving it here would silently give
+                // the research ledger quotes no live round ever saw.
+                retain_full_audit: false,
+                ..RoundMode::live()
+            },
+        )
+        .map(RoundExecution::into_outcome)
     }
 
     fn validate_research_policy(&self, policy: ResearchEntryPolicy) -> IntradayResult<()> {
@@ -749,32 +818,18 @@ impl IntradayStore {
         Ok(())
     }
 
-    fn run_with_policy(
+    fn run_in_mode(
         &mut self,
         request: &RunRoundRequest,
-        policy: ResearchEntryPolicy,
-        input: SignalInput<'_>,
-    ) -> IntradayResult<RoundOutcome> {
-        self.run_with_policy_readback(request, policy, input, DecisionReadback::Full)
-            .map(RoundExecution::into_outcome)
-    }
-
-    fn run_with_policy_readback(
-        &mut self,
-        request: &RunRoundRequest,
-        policy: ResearchEntryPolicy,
-        input: SignalInput<'_>,
-        readback: DecisionReadback,
+        mode: RoundMode<'_>,
     ) -> IntradayResult<RoundExecution> {
         validate_round_request(request)?;
-        if let Some(outcome) = self.stored_round_execution(&request.round_id, readback)? {
+        if let Some(outcome) = self.stored_round_execution(&request.round_id, mode.readback)? {
             return Ok(mark_idempotent(outcome));
         }
-        let retain_full_audit = matches!(&input, SignalInput::Current);
-        let (signal_quotes, advice) = match input {
-            SignalInput::Current => (Some(request.quotes.as_slice()), request.advice.clone()),
-            SignalInput::Prior(prior) => (prior.map(|round| round.quotes.as_slice()),
-                                          prior.and_then(|round| round.advice.clone())),
+        let advice = match &mode.input {
+            SignalInput::Current => request.advice.clone(),
+            SignalInput::Prior(prior) => prior.and_then(|round| round.advice.clone()),
         };
         let ai = super::apply_ai_advice(&request.round_id, advice);
         let transaction = self.conn.transaction_with_behavior(
@@ -783,7 +838,7 @@ impl IntradayStore {
         // A concurrent POST with the same round_id waits on the writer; after
         // the lock is acquired, recheck rather than relying on a race-free UNIQUE.
         if let Some(outcome) =
-            stored_round_execution_tx(&transaction, &request.round_id, readback)?
+            stored_round_execution_tx(&transaction, &request.round_id, mode.readback)?
         {
             transaction.rollback()?;
             return Ok(mark_idempotent(outcome));
@@ -796,10 +851,7 @@ impl IntradayStore {
             &ai,
             &account,
             &mut books,
-            policy,
-            signal_quotes,
-            retain_full_audit,
-            readback,
+            &mode,
         )?;
         transaction.commit()?;
         Ok(outcome)
@@ -855,7 +907,7 @@ impl IntradayStore {
             .iter()
             .flat_map(|book| book.positions.iter().map(|position| position.symbol.clone()))
             .collect();
-        let (prices, names) = latest_quotes(&snapshot, &held)?;
+        let LatestQuotes { prices, names } = latest_quotes(&snapshot, &held)?;
         // A position's name is the most recent real name for its symbol. The
         // name map already excludes blanks and placeholders; absent stays NULL.
         let position_names: BTreeMap<String, Option<String>> = books
@@ -1127,10 +1179,9 @@ impl IntradayStore {
             let mut statement = self.conn.prepare(
                 "SELECT round_id FROM round ORDER BY started_at DESC LIMIT ?",
             )?;
-            let rows = statement
+            statement
                 .query_map(params![window], |row| row.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            rows
+                .collect::<Result<Vec<_>, _>>()?
         };
         if rounds.is_empty() {
             return Ok(RiskSummary {
@@ -1707,11 +1758,15 @@ fn run_round_tx(
     ai: &AiApplication,
     account: &AccountRow,
     books: &mut [SlotBook; 2],
-    policy: ResearchEntryPolicy,
-    signal_quotes: Option<&[Quote]>,
-    retain_full_audit: bool,
-    readback: DecisionReadback,
+    mode: &RoundMode<'_>,
 ) -> IntradayResult<RoundExecution> {
+    let RoundMode {
+        policy,
+        retain_full_audit,
+        readback,
+        ..
+    } = *mode;
+    let signal_quotes = mode.signal_quotes(request);
     let started_at = request.fetched_at.as_deref().unwrap_or(&request.quote_time);
     let finished_at = &request.quote_time;
     let created_at = finished_at;
@@ -1980,7 +2035,11 @@ fn run_round_tx(
         ],
     )?;
 
-    let (stored_decisions, decision_count, blocked_top3) = decisions_for_response(
+    let DecisionReadbackResult {
+        decisions: stored_decisions,
+        decision_count,
+        blocked_top3,
+    } = decisions_for_response(
         transaction,
         &request.round_id,
         Some(&round_quotes),
@@ -2750,7 +2809,7 @@ fn latest_prices_for(
              LEFT JOIN round r ON r.round_id = q.round_id \
              WHERE q.price_cents > 0";
     match symbols {
-        Some(list) if list.is_empty() => Ok(BTreeMap::new()),
+        Some([]) => Ok(BTreeMap::new()),
         Some(list) => {
             let placeholders = vec!["?"; list.len()].join(",");
             let sql = format!(
@@ -2781,10 +2840,14 @@ fn latest_prices_for(
 
 /// Latest mark plus the latest non-empty display name for every quoted symbol.
 /// An old row without a name is left NULL; no name is inferred from a code.
-fn latest_quotes(
-    conn: &impl ConnLike,
-    symbols: &[String],
-) -> IntradayResult<(BTreeMap<String, i64>, BTreeMap<String, Option<String>>)> {
+struct LatestQuotes {
+    prices: BTreeMap<String, i64>,
+    /// `None` when the archive predates the `name` column: names are then
+    /// unknown rather than absent, and the caller must not print blank names.
+    names: BTreeMap<String, Option<String>>,
+}
+
+fn latest_quotes(conn: &impl ConnLike, symbols: &[String]) -> IntradayResult<LatestQuotes> {
     // A read-only connection opened against a database whose `name` column was
     // never added has no names to show; it must still return prices and NULLs.
     let has_name = conn
@@ -2794,7 +2857,10 @@ fn latest_quotes(
         .iter()
         .any(|column| column == "name");
     if !has_name {
-        return Ok((latest_prices_for(conn, Some(symbols))?, BTreeMap::new()));
+        return Ok(LatestQuotes {
+            prices: latest_prices_for(conn, Some(symbols))?,
+            names: BTreeMap::new(),
+        });
     }
     let prices = latest_prices_for(conn, Some(symbols))?;
     // Names for the held symbols only. The archive gains a row per symbol per
@@ -2819,7 +2885,10 @@ fn latest_quotes(
         .into_iter()
         .map(|(symbol, name)| (symbol, sanitized_name(Some(&name))))
         .collect();
-    Ok((prices, known_names))
+    Ok(LatestQuotes {
+        prices,
+        names: known_names,
+    })
 }
 
 /// `prices` holds each symbol's newest real quote_snapshot mark (the POST
@@ -3008,8 +3077,11 @@ fn stored_round_execution_tx(
         return Ok(None);
     };
     round.idempotent = false;
-    let (decisions, decision_count, blocked_top3) =
-        decisions_for_response(transaction, round_id, None, readback)?;
+    let DecisionReadbackResult {
+        decisions,
+        decision_count,
+        blocked_top3,
+    } = decisions_for_response(transaction, round_id, None, readback)?;
     let trades = decorate_trades(transaction, None, read_trades_tx(transaction, round_id)?)?;
     let ai = read_ai_tx(transaction, round_id)?;
     // Replays are pure reads: no quote, decision, trade or equity row is added.
@@ -3163,12 +3235,24 @@ fn read_decisions_tx(
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
+/// What one response may say about the round's decisions.
+///
+/// The two readback modes fill different halves: a full read carries the rows
+/// and derives the count from them, a summary read counts in SQL and carries no
+/// rows. Returning a three-tuple made every caller invent a name for a `usize`
+/// that means "how many decisions were written", not "how many were returned".
+struct DecisionReadbackResult {
+    decisions: Vec<StoredDecision>,
+    decision_count: usize,
+    blocked_top3: Vec<(String, i64)>,
+}
+
 fn decisions_for_response(
     conn: &impl ConnLike,
     round_id: &str,
     round_names: Option<&BTreeMap<String, Option<String>>>,
     readback: DecisionReadback,
-) -> IntradayResult<(Vec<StoredDecision>, usize, Vec<(String, i64)>)> {
+) -> IntradayResult<DecisionReadbackResult> {
     match readback {
         DecisionReadback::Full => {
             let decisions = decorate_decisions(
@@ -3177,12 +3261,19 @@ fn decisions_for_response(
                 round_names,
                 read_decisions_tx(conn, round_id)?,
             )?;
-            let count = decisions.len();
-            Ok((decisions, count, Vec::new()))
+            Ok(DecisionReadbackResult {
+                decision_count: decisions.len(),
+                decisions,
+                blocked_top3: Vec::new(),
+            })
         }
         DecisionReadback::Summary => {
-            let (count, top3) = read_decision_summary_tx(conn, round_id)?;
-            Ok((Vec::new(), count, top3))
+            let (decision_count, blocked_top3) = read_decision_summary_tx(conn, round_id)?;
+            Ok(DecisionReadbackResult {
+                decisions: Vec::new(),
+                decision_count,
+                blocked_top3,
+            })
         }
     }
 }

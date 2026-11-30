@@ -86,13 +86,15 @@ fn replay(input: impl BufRead) -> Result<serde_json::Value, Box<dyn Error>> {
             if let Some(done) = day {
                 report.push(day_result(
                     done,
-                    start_equity,
-                    equity,
-                    trades,
-                    buy_count,
-                    drawdown,
-                    rounds,
-                    buckets.len(),
+                    DayOutcome {
+                        start: start_equity,
+                        end: equity,
+                        trades,
+                        buys: buy_count,
+                        drawdown,
+                        rounds,
+                        buckets: buckets.len(),
+                    },
                 ));
             }
             day = Some(next_day);
@@ -105,9 +107,8 @@ fn replay(input: impl BufRead) -> Result<serde_json::Value, Box<dyn Error>> {
             rounds = 0;
             buckets.clear();
         }
-        let minutes = timestamp.hour() * 60 + timestamp.minute();
-        if (570..690).contains(&minutes) || (780..900).contains(&minutes) {
-            buckets.insert(minutes / 3);
+        if let Some(slot) = coverage_slot(&timestamp) {
+            buckets.insert(slot);
         }
         let policy = if next_day > formation || (experiment.diagnostic && next_day == formation) {
             experiment.policy
@@ -148,13 +149,15 @@ fn replay(input: impl BufRead) -> Result<serde_json::Value, Box<dyn Error>> {
     let last_day = day.ok_or("no round data")?;
     report.push(day_result(
         last_day,
-        start_equity,
-        equity,
-        trades,
-        buy_count,
-        drawdown,
-        rounds,
-        buckets.len(),
+        DayOutcome {
+            start: start_equity,
+            end: equity,
+            trades,
+            buys: buy_count,
+            drawdown,
+            rounds,
+            buckets: buckets.len(),
+        },
     ));
     Ok(json!({
         "formed_on": experiment.formed_on.to_string(), "policy": experiment.policy,
@@ -163,19 +166,94 @@ fn replay(input: impl BufRead) -> Result<serde_json::Value, Box<dyn Error>> {
     }))
 }
 
-fn day_result(
-    day: NaiveDate,
+/// The replay follows the live loop's three-minute boundaries. A round can be
+/// a little early or late (AI and quote fetching take time), so floor-dividing
+/// the minute put two adjacent rounds in one bucket and left another empty.
+/// Round to the nearest scheduled slot instead, then clamp a closing round to
+/// the last slot of its session.
+fn coverage_slot(timestamp: &DateTime<FixedOffset>) -> Option<u32> {
+    const MORNING_OPEN: u32 = 9 * 3600 + 30 * 60;
+    const MORNING_LAST: u32 = 11 * 3600 + 27 * 60;
+    const AFTERNOON_OPEN: u32 = 13 * 3600;
+    const AFTERNOON_LAST: u32 = 14 * 3600 + 57 * 60;
+
+    let minutes = timestamp.hour() * 60 + timestamp.minute();
+    let morning = (570..690).contains(&minutes);
+    let afternoon = (780..900).contains(&minutes);
+    if !morning && !afternoon {
+        return None;
+    }
+    let seconds = timestamp.hour() * 3600 + timestamp.minute() * 60 + timestamp.second();
+    let rounded = ((seconds + 90) / 180) * 180;
+    Some(if morning {
+        rounded.clamp(MORNING_OPEN, MORNING_LAST)
+    } else {
+        rounded.clamp(AFTERNOON_OPEN, AFTERNOON_LAST)
+    })
+}
+
+/// One replayed day's per-slot totals.
+///
+/// Five of the six arrays are `[i64; 2]` (or `[usize; 2]`) indexed by slot, so
+/// the old positional signature accepted `start` where `end` belonged and
+/// produced a plausible return series from the wrong pair of prices. Naming
+/// each field makes the slot index the only positional thing left.
+struct DayOutcome {
     start: [i64; 2],
     end: [i64; 2],
     trades: [usize; 2],
     buys: [usize; 2],
     drawdown: [i64; 2],
+    /// Rounds the archive held for this day, and how many scheduled slots they
+    /// covered. Both are properties of the day, not of a slot.
     rounds: usize,
     buckets: usize,
-) -> serde_json::Value {
+}
+
+fn day_result(day: NaiveDate, outcome: DayOutcome) -> serde_json::Value {
+    let DayOutcome {
+        start,
+        end,
+        trades,
+        buys,
+        drawdown,
+        rounds,
+        buckets,
+    } = outcome;
     let returns = (0..2)
         .map(|i| (start[i] > 0).then(|| (end[i] - start[i]) as f64 * 10_000.0 / start[i] as f64))
         .collect::<Vec<_>>();
     json!({ "day": day.to_string(), "start_equity_cents": start, "end_equity_cents": end,
         "fills": trades, "buys": buys, "max_drawdown_bps": drawdown, "rounds": rounds, "covered_buckets": buckets, "return_bps": returns })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::coverage_slot;
+    use chrono::DateTime;
+
+    fn slot(text: &str) -> Option<u32> {
+        coverage_slot(&DateTime::parse_from_rfc3339(text).unwrap())
+    }
+
+    #[test]
+    fn coverage_aligns_to_nearest_scheduled_three_minute_slot() {
+        assert_eq!(slot("2026-11-25T13:14:18+08:00"), Some(13 * 3600 + 15 * 60));
+        assert_eq!(slot("2026-11-25T13:12:09+08:00"), Some(13 * 3600 + 12 * 60));
+        assert_eq!(slot("2026-11-26T10:46:47+08:00"), Some(10 * 3600 + 48 * 60));
+        assert_eq!(slot("2026-11-26T11:22:28+08:00"), Some(11 * 3600 + 21 * 60));
+        assert_eq!(slot("2026-11-25T13:22:28+08:00"), Some(13 * 3600 + 21 * 60));
+    }
+
+    #[test]
+    fn coverage_stays_inside_the_two_sessions() {
+        assert_eq!(slot("2026-11-26T09:30:00+08:00"), Some(9 * 3600 + 30 * 60));
+        assert_eq!(slot("2026-11-26T11:29:59+08:00"), Some(11 * 3600 + 27 * 60));
+        assert_eq!(slot("2026-11-26T13:00:00+08:00"), Some(13 * 3600));
+        assert_eq!(slot("2026-11-26T14:59:59+08:00"), Some(14 * 3600 + 57 * 60));
+        assert_eq!(slot("2026-11-26T09:29:59+08:00"), None);
+        assert_eq!(slot("2026-11-26T11:30:00+08:00"), None);
+        assert_eq!(slot("2026-11-26T12:59:59+08:00"), None);
+        assert_eq!(slot("2026-11-26T15:00:00+08:00"), None);
+    }
 }

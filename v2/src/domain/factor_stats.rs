@@ -308,7 +308,7 @@ mod tests {
             .map(|index| observation(index * 100, index * 10))
             .collect();
         let (_, spread) = evaluate(&observations, &[]).unwrap();
-        assert_eq!(spread.low_bps.unwrap(), (0 + 10 + 20 + 30) / 4);
+        assert_eq!(spread.low_bps.unwrap(), (10 + 20 + 30) / 4);
         assert_eq!(spread.high_bps.unwrap(), (160 + 170 + 180 + 190) / 4);
         assert_eq!(
             spread.spread_bps.unwrap(),

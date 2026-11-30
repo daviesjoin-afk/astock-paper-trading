@@ -269,25 +269,27 @@ pub fn run(args: &[String]) -> i32 {
     run_loop(
         &config,
         &calendar,
-        || Utc::now().with_timezone(&shanghai()),
-        thread::sleep,
-        |session| {
-            super::feed::build_snapshot_for_session(
-                &config.universe,
-                config.history_db.as_deref(),
-                DEFAULT_BATCH,
-                Some(session),
-            )
+        Ports {
+            clock: || Utc::now().with_timezone(&shanghai()),
+            sleep: thread::sleep,
+            snapshot: |session| {
+                super::feed::build_snapshot_for_session(
+                    &config.universe,
+                    config.history_db.as_deref(),
+                    DEFAULT_BATCH,
+                    Some(session),
+                )
+            },
+            advise: |snapshot, round_id| request_advice(&config, snapshot, round_id),
+            post: |path, payload| {
+                super::http::json(
+                    &format!("{}{path}", config.api),
+                    Some(payload),
+                    HTTP_TIMEOUT,
+                )
+            },
+            emit: |event, fields| emit_log(&config.log, event, fields),
         },
-        |snapshot, round_id| request_advice(&config, snapshot, round_id),
-        |path, payload| {
-            super::http::json(
-                &format!("{}{path}", config.api),
-                Some(payload),
-                HTTP_TIMEOUT,
-            )
-        },
-        |event, fields| emit_log(&config.log, event, fields),
     )
 }
 
@@ -477,17 +479,63 @@ fn blocked_top3(decisions: &[Value]) -> Vec<(&str, usize)> {
     reasons
 }
 
-fn run_round(
+/// Everything the scheduler reaches outside itself through.
+///
+/// The loop owns no clock, no network and no feed: it is handed one function
+/// per capability, which is what lets the tests drive a whole session through
+/// `--once` without a real tape. They arrived as six positional arguments to
+/// `run_loop` and four more to `run_round`, and every call site repeated the
+/// same order. Grouping them makes a test stub read as "this is the clock,
+/// this is the feed" instead of relying on argument position.
+///
+/// They stay one struct rather than separate fields on `Config` because they
+/// are behaviour, not settings: `Config` is parsed from the command line and
+/// compared in tests, while these closures capture mutable test state.
+///
+/// The bounds live here rather than on each function. `impl Trait` in a struct
+/// field is not allowed, and spelling the six signatures at every call site is
+/// exactly the repetition this type exists to remove; a `where` clause is what
+/// lets the compiler see one concrete set of closure types per instantiation.
+struct Ports<C, S, F, A, P, E>
+where
+    C: FnMut() -> DateTime<FixedOffset>,
+    S: FnMut(Duration),
+    F: FnMut(RangeInclusive<DateTime<FixedOffset>>) -> Result<Value, String>,
+    A: FnMut(&Value, &str) -> Result<Advice, String>,
+    P: FnMut(&str, &Value) -> Result<Value, String>,
+    E: FnMut(&str, Value),
+{
+    clock: C,
+    sleep: S,
+    snapshot: F,
+    advise: A,
+    post: P,
+    emit: E,
+}
+
+fn run_round<C, S, F, A, P, E>(
     state: &mut RoundState,
     snapshot: Result<Value, String>,
     scheduled_at: DateTime<FixedOffset>,
     checked_at: DateTime<FixedOffset>,
     config: &Config,
-    clock: &mut impl FnMut() -> DateTime<FixedOffset>,
-    advise: &mut impl FnMut(&Value, &str) -> Result<Advice, String>,
-    post: &mut impl FnMut(&str, &Value) -> Result<Value, String>,
-    emit: &mut impl FnMut(&str, Value),
-) -> bool {
+    ports: &mut Ports<C, S, F, A, P, E>,
+) -> bool
+where
+    C: FnMut() -> DateTime<FixedOffset>,
+    S: FnMut(Duration),
+    F: FnMut(RangeInclusive<DateTime<FixedOffset>>) -> Result<Value, String>,
+    A: FnMut(&Value, &str) -> Result<Advice, String>,
+    P: FnMut(&str, &Value) -> Result<Value, String>,
+    E: FnMut(&str, Value),
+{
+    let Ports {
+        clock,
+        advise,
+        post,
+        emit,
+        ..
+    } = ports;
     let snapshot = match snapshot {
         Ok(snapshot) => snapshot,
         Err(reason) => {
@@ -676,26 +724,29 @@ fn close_evolve(
     }
 }
 
-fn run_loop(
+fn run_loop<C, S, F, A, P, E>(
     config: &Config,
     calendar: &TradingCalendar,
-    mut clock: impl FnMut() -> DateTime<FixedOffset>,
-    mut sleep: impl FnMut(Duration),
-    mut snapshot: impl FnMut(RangeInclusive<DateTime<FixedOffset>>) -> Result<Value, String>,
-    mut advise: impl FnMut(&Value, &str) -> Result<Advice, String>,
-    mut post: impl FnMut(&str, &Value) -> Result<Value, String>,
-    mut emit: impl FnMut(&str, Value),
-) -> i32 {
+    mut ports: Ports<C, S, F, A, P, E>,
+) -> i32
+where
+    C: FnMut() -> DateTime<FixedOffset>,
+    S: FnMut(Duration),
+    F: FnMut(RangeInclusive<DateTime<FixedOffset>>) -> Result<Value, String>,
+    A: FnMut(&Value, &str) -> Result<Advice, String>,
+    P: FnMut(&str, &Value) -> Result<Value, String>,
+    E: FnMut(&str, Value),
+{
     let mut state = RoundState::default();
     let mut rounds = 0;
     let mut waits = 0;
     let mut last_idle_reason = None;
     loop {
-        let mut now = clock();
+        let mut now = (ports.clock)();
         let day = now.date_naive();
         let calendar_day = match calendar.day(day) {
             Ok(CalendarDay::Unknown) => {
-                emit(
+                (ports.emit)(
                     "calendar_unavailable",
                     json!({"reason": "calendar_coverage_missing", "day": day.to_string()}),
                 );
@@ -703,7 +754,7 @@ fn run_loop(
             }
             Ok(calendar_day) => calendar_day,
             Err(_) => {
-                emit(
+                (ports.emit)(
                     "calendar_unavailable",
                     json!({"reason": "invalid_calendar", "day": day.to_string()}),
                 );
@@ -727,24 +778,21 @@ fn run_loop(
                 .with_time(close)
                 .single()
                 .expect("fixed Shanghai offset");
-            let input = snapshot(session_start..=session_end);
+            let input = (ports.snapshot)(session_start..=session_end);
             let posted = run_round(
                 &mut state,
                 input,
                 now,
-                clock(),
+                (ports.clock)(),
                 config,
-                &mut clock,
-                &mut advise,
-                &mut post,
-                &mut emit,
+                &mut ports,
             );
             if config.once {
                 return i32::from(!posted);
             }
             rounds += u64::from(posted);
             // A slow round can cross a polling boundary or the session close.
-            now = clock();
+            now = (ports.clock)();
             if now.date_naive() != day {
                 continue;
             }
@@ -756,7 +804,7 @@ fn run_loop(
             };
             if last_idle_reason != Some(reason) {
                 last_idle_reason = Some(reason);
-                emit(
+                (ports.emit)(
                     "outside_session",
                     json!({"reason": reason, "local_time": now.to_rfc3339()}),
                 );
@@ -767,14 +815,14 @@ fn run_loop(
         }
         let past_close = now.time() >= config.close;
         if trading && past_close && state.day == Some(day) {
-            close_evolve(&mut state, now, &mut post, &mut emit);
+            close_evolve(&mut state, now, &mut ports.post, &mut ports.emit);
         }
         if config.max_rounds.is_some_and(|limit| rounds >= limit) {
             return 0;
         }
         if past_close || !trading {
             let Some(target) = next_session_open(calendar, now) else {
-                emit(
+                (ports.emit)(
                     "calendar_unavailable",
                     json!({"reason": "calendar_coverage_missing", "day": day.to_string()}),
                 );
@@ -782,7 +830,7 @@ fn run_loop(
             };
             waits += 1;
             if waits > MAX_CONSECUTIVE_WAITS {
-                emit(
+                (ports.emit)(
                     "wait_limit_reached",
                     json!({"waits": waits, "until": target.to_rfc3339()}),
                 );
@@ -793,13 +841,13 @@ fn run_loop(
                 .to_std()
                 .unwrap()
                 .max(Duration::from_secs(1));
-            emit(
+            (ports.emit)(
                 "waiting_for_open",
                 json!({"until": target.to_rfc3339(), "seconds": delay.as_secs_f64().round_ties_even() as u64}),
             );
-            sleep(delay);
+            (ports.sleep)(delay);
         } else {
-            sleep(next_boundary(now, config.interval));
+            (ports.sleep)(next_boundary(now, config.interval));
         }
     }
 }
@@ -928,12 +976,13 @@ mod tests {
             let mut requests = 0;
             let mut events = Vec::new();
             let code = run_loop(
-                &config(args),
-                &load_calendar(None).unwrap(),
-                || now.get(),
-                |_| panic!("--once must not sleep"),
-                |_| Ok(quotes.clone()),
-                |input, id| {
+            &config(args),
+            &load_calendar(None).unwrap(),
+            Ports {
+                clock: || now.get(),
+                sleep: |_| panic!("--once must not sleep"),
+                snapshot: |_| Ok(quotes.clone()),
+                advise: |input, id| {
                     requests += 1;
                     assert_eq!(input, &quotes);
                     assert_eq!(id, "2026-11-20-100000");
@@ -949,7 +998,7 @@ mod tests {
                         })
                     }
                 },
-                |path, payload| {
+                post: |path, payload| {
                     posts += 1;
                     assert_eq!(path, "/v2/live/round");
                     assert_eq!(
@@ -958,8 +1007,9 @@ mod tests {
                     );
                     Ok(json!({}))
                 },
-                |event, _| events.push(event.to_owned()),
-            );
+                emit: |event, _| events.push(event.to_owned()),
+            },
+        );
             assert_eq!(posts, usize::from(!expired && !observe_only));
             assert_eq!(requests, usize::from(!observe_only));
             assert_eq!(code, i32::from(expired));
@@ -977,11 +1027,12 @@ mod tests {
         let code = run_loop(
             &config(&["--once"]),
             &load_calendar(None).unwrap(),
-            || now,
-            |_| panic!("--once must not sleep"),
-            |_| Ok(snapshot.clone()),
-            |_, _| panic!("AI disabled"),
-            |path, body| {
+            Ports {
+                clock: || now,
+                sleep: |_| panic!("--once must not sleep"),
+                snapshot: |_| Ok(snapshot.clone()),
+                advise: |_, _| panic!("AI disabled"),
+                post: |path, body| {
                 calls += 1;
                 assert_eq!(path, "/v2/live/round");
                 assert_eq!(
@@ -1005,7 +1056,8 @@ mod tests {
                     "ai": {"ok": false, "error": "no_advice"},
                 }))
             },
-            |event, fields| events.push((event.to_owned(), fields)),
+                emit: |event, fields| events.push((event.to_owned(), fields)),
+            },
         );
         assert_eq!(code, 0);
         assert_eq!(calls, 1);
@@ -1070,15 +1122,17 @@ mod tests {
             let mut input = input;
             assert_eq!(
                 run_loop(
-                    &config(&["--once", "--close=14:30"]),
-                    &load_calendar(None).unwrap(),
-                    || local(at),
-                    |_| panic!("--once must not sleep"),
-                    |_| input.take().expect("feed must not be called"),
-                    |_, _| panic!("AI disabled"),
-                    |_, _| panic!("kernel must not be called"),
-                    |event, _| events.push(event.to_owned()),
-                ),
+            &config(&["--once", "--close=14:30"]),
+            &load_calendar(None).unwrap(),
+            Ports {
+                clock: || local(at),
+                sleep: |_| panic!("--once must not sleep"),
+                snapshot: |_| input.take().expect("feed must not be called"),
+                advise: |_, _| panic!("AI disabled"),
+                post: |_, _| panic!("kernel must not be called"),
+                emit: |event, _| events.push(event.to_owned()),
+            },
+        ),
                 code
             );
             assert_eq!(events, [expected]);
@@ -1115,25 +1169,27 @@ mod tests {
             let mut sent = false;
             assert_eq!(
                 run_loop(
-                    &config(&["--once", "--interval=1200"]),
-                    &load_calendar(None).unwrap(),
-                    || clocks.next().unwrap(),
-                    |_| panic!("--once must not sleep"),
-                    |_| Ok(input.clone()),
-                    |_, _| panic!("AI disabled"),
-                    |path, _| {
+            &config(&["--once", "--interval=1200"]),
+            &load_calendar(None).unwrap(),
+            Ports {
+                clock: || clocks.next().unwrap(),
+                sleep: |_| panic!("--once must not sleep"),
+                snapshot: |_| Ok(input.clone()),
+                advise: |_, _| panic!("AI disabled"),
+                post: |path, _| {
                         assert_eq!(path, "/v2/live/round");
                         sent = true;
                         Ok(json!({}))
                     },
-                    |event, fields| match reason {
+                emit: |event, fields| match reason {
                         Some(reason) => {
                             assert_eq!(event, "round_skipped");
                             assert_eq!(fields["reason"], reason);
                         }
                         None => assert_eq!(event, "round"),
                     },
-                ),
+            },
+        ),
                 i32::from(reason.is_some())
             );
             assert_eq!(sent, reason.is_none());
@@ -1150,15 +1206,17 @@ mod tests {
         let mut events = Vec::new();
         assert_eq!(
             run_loop(
-                &config(&[]),
-                &calendar,
-                || local("2026-12-31T15:01:00"),
-                |_| panic!("must not schedule beyond coverage"),
-                |_| panic!("must not fetch outside the session"),
-                |_, _| panic!("AI disabled"),
-                |_, _| panic!("must not post without rounds"),
-                |event, fields| events.push((event.to_owned(), fields)),
-            ),
+            &config(&[]),
+            &calendar,
+            Ports {
+                clock: || local("2026-12-31T15:01:00"),
+                sleep: |_| panic!("must not schedule beyond coverage"),
+                snapshot: |_| panic!("must not fetch outside the session"),
+                advise: |_, _| panic!("AI disabled"),
+                post: |_, _| panic!("must not post without rounds"),
+                emit: |event, fields| events.push((event.to_owned(), fields)),
+            },
+        ),
             1
         );
         assert_eq!(events.last().unwrap().0, "calendar_unavailable");
@@ -1178,12 +1236,13 @@ mod tests {
         let code = run_loop(
             &config(&["--max-rounds=1"]),
             &load_calendar(None).unwrap(),
-            || now.get(),
-            |delay| {
+            Ports {
+                clock: || now.get(),
+                sleep: |delay| {
                 delays.push(delay.as_secs());
                 now.set(now.get() + delay);
             },
-            |_| {
+                snapshot: |_| {
                 polls.push(now.get());
                 if polls.len() == 1 {
                     now.set(now.get() + Duration::from_secs(35));
@@ -1191,8 +1250,8 @@ mod tests {
                 }
                 Ok(snapshot("2026-11-20 10:03:00"))
             },
-            |_, _| panic!("AI disabled"),
-            |path, body| {
+                advise: |_, _| panic!("AI disabled"),
+                post: |path, body| {
                 assert_eq!(path, "/v2/live/round");
                 attempts.push(body["round_id"].clone());
                 if attempts.len() == 1 {
@@ -1200,7 +1259,8 @@ mod tests {
                 }
                 Ok(json!({}))
             },
-            |event, _| events.push(event.to_owned()),
+                emit: |event, _| events.push(event.to_owned()),
+            },
         );
         assert_eq!(code, 0);
         assert_eq!(
@@ -1225,14 +1285,15 @@ mod tests {
         let code = run_loop(
             &config(&["--max-rounds=3"]),
             &load_calendar(None).unwrap(),
-            || now.get(),
-            |delay| {
+            Ports {
+                clock: || now.get(),
+                sleep: |delay| {
                 pauses.push(delay.as_secs());
                 now.set(now.get() + delay);
             },
-            |_| Ok(snapshot(&now.get().to_rfc3339())),
-            |_, _| panic!("AI disabled"),
-            |path, body| {
+                snapshot: |_| Ok(snapshot(&now.get().to_rfc3339())),
+                advise: |_, _| panic!("AI disabled"),
+                post: |path, body| {
                 calls.push(path.to_owned());
                 match path {
                     "/v2/live/round" => {
@@ -1262,7 +1323,8 @@ mod tests {
                     _ => panic!("unexpected kernel call {path}"),
                 }
             },
-            |event, _| events.push(event.to_owned()),
+                emit: |event, _| events.push(event.to_owned()),
+            },
         );
         assert_eq!(code, 0);
         assert_eq!(
@@ -1289,12 +1351,14 @@ mod tests {
         let code = run_loop(
             &config(&[]),
             &load_calendar(None).unwrap(),
-            || local("2026-11-21T10:03:05"),
-            |_| sleeps += 1,
-            |_| panic!("weekend must not fetch"),
-            |_, _| panic!("AI disabled"),
-            |_, _| panic!("weekend with no observed rounds must not post"),
-            |event, _| events.push(event.to_owned()),
+            Ports {
+                clock: || local("2026-11-21T10:03:05"),
+                sleep: |_| sleeps += 1,
+                snapshot: |_| panic!("weekend must not fetch"),
+                advise: |_, _| panic!("AI disabled"),
+                post: |_, _| panic!("weekend with no observed rounds must not post"),
+                emit: |event, _| events.push(event.to_owned()),
+            },
         );
         assert_eq!(code, 1);
         assert_eq!(sleeps, 5);

@@ -473,6 +473,20 @@ def run_round(*, config: "Config", kernel: Kernel, log: Log,
               state: RoundState, snapshot: Mapping[str, Any] | None = None) -> bool:
     """Execute one scheduled round. Returns whether a round was POSTed."""
     round_started = time.monotonic()
+    # Prep runs inside a 180-second round and took 33-45s of it on 2026-11-30,
+    # so which stage owns that time decides whether a slow AI answer still
+    # leaves room to post. One total was not enough to say: the stages are
+    # independent (a quote pull, two ledger reads, three remote blocks), and a
+    # single `prep_ms` could only ever show that something was slow.
+    stage_ms: dict[str, int] = {}
+    stage_mark = round_started
+
+    def mark(stage: str) -> None:
+        nonlocal stage_mark
+        now = time.monotonic()
+        stage_ms[stage] = max(0, round((now - stage_mark) * 1_000))
+        stage_mark = now
+
     if snapshot is None:
         try:
             snapshot = config.feed_builder(
@@ -481,6 +495,7 @@ def run_round(*, config: "Config", kernel: Kernel, log: Log,
         except feed.FeedError as error:
             log.emit("feed_failed", reason=str(error))
             return False
+    mark("feed")
     quotes = snapshot.get("quotes")
     if not isinstance(quotes, list) or not quotes:
         log.emit("round_skipped", reason="empty_quote_snapshot",
@@ -530,6 +545,7 @@ def run_round(*, config: "Config", kernel: Kernel, log: Log,
         except Exception as error:  # noqa: BLE001 - digest state is optional
             log.emit("trades_read_failed", reason=str(error))
         digest = market_digest(snapshot, account=account, trades=trades)
+        mark("digest")
         # The observer is otherwise stateless: it cannot see that its own blocks
         # in this regime gave up real gains. Load the measured record once per
         # session and hand it over, so advice is conditioned on its own results.
@@ -545,6 +561,7 @@ def run_round(*, config: "Config", kernel: Kernel, log: Log,
             ("heat", fetch_heat_block),
             ("northbound", fetch_northbound_block),
         ], log=log, round_id=round_id)
+        mark("enrich")
         digest = attach_news(digest, blocks["news"])
         digest = attach_hot(digest, blocks["heat"])
         digest = attach_northbound(digest, blocks["northbound"])
@@ -555,6 +572,7 @@ def run_round(*, config: "Config", kernel: Kernel, log: Log,
         direct_ok = False
         ai_started = time.monotonic()
         prep_ms = max(0, round((ai_started - round_started) * 1_000))
+        stage_ms["attach"] = max(0, round((ai_started - stage_mark) * 1_000))
         ai_source = "settings"
         try:
             # `urllib`'s timeout bounds a single socket operation, not the
@@ -663,6 +681,10 @@ def run_round(*, config: "Config", kernel: Kernel, log: Log,
         ai_ms = max(0, round((time.monotonic() - ai_started) * 1_000))
     ai_observation = {
         "prep_ms": prep_ms,
+        # Which stage inside prep owned the time. Summing these reproduces
+        # `prep_ms` (bar a millisecond of rounding), so a stage that regresses
+        # is visible instead of being lost in one aggregate.
+        "prep_stage_ms": stage_ms or None,
         "ai_ms": ai_ms,
         "ai_source": ai_source,
         "attempts": ai_attempts,

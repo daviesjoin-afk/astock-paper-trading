@@ -84,9 +84,9 @@ fn steady_signal_requires_trend_and_low_volatility() {
     values.extend((0..20).map(|index| 1_120 + index));
     assert!(signal(StrategyId::Steady, &bars(&values)).unwrap().is_some());
     let mut noisy = values.clone();
-    for index in 0..values.len() {
+    for (index, value) in noisy.iter_mut().enumerate() {
         if index % 2 == 0 {
-            noisy[index] += 300;
+            *value += 300;
         }
     }
     assert!(signal(StrategyId::Steady, &bars(&noisy)).unwrap().is_none());
@@ -166,16 +166,9 @@ fn stop_loss_exits_inside_the_holding_period() {
     settle_overnight(&mut book).unwrap();
     // Down 13%: past the stop, but only 2 days held.
     let closes = BTreeMap::from([("600000.SH".to_string(), 870)]);
-    let orders = orders_for_day(
-        StrategyId::Steady,
-        &book.positions,
-        &[strong("600000.SH")],
-        book.cash_cents,
-        book.cash_cents,
-        &closes,
-        &closes,
-        &book.sellable,
-    );
+    let orders = orders_for_day(StrategyId::Steady,
+        SlotState { positions: &book.positions, signals: &[strong("600000.SH")], sellable: &book.sellable, cash_cents: book.cash_cents },
+        book.cash_cents, PriceMaps::same(&closes));
     assert_eq!(orders.len(), 1);
     assert_eq!(orders[0].side, "sell");
     assert_eq!(orders[0].reason, "stop_loss");
@@ -188,16 +181,9 @@ fn a_small_drawdown_inside_the_holding_period_does_not_exit() {
     apply_buy(&mut book, "600000.SH", 1_000, 1_000, 5, "2026-11-02").unwrap();
     settle_overnight(&mut book).unwrap();
     let closes = BTreeMap::from([("600000.SH".to_string(), 950)]);
-    let orders = orders_for_day(
-        StrategyId::Steady,
-        &book.positions,
-        &[strong("600000.SH")],
-        book.cash_cents,
-        book.cash_cents,
-        &closes,
-        &closes,
-        &book.sellable,
-    );
+    let orders = orders_for_day(StrategyId::Steady,
+        SlotState { positions: &book.positions, signals: &[strong("600000.SH")], sellable: &book.sellable, cash_cents: book.cash_cents },
+        book.cash_cents, PriceMaps::same(&closes));
     assert!(orders.is_empty());
 }
 
@@ -286,29 +272,15 @@ fn strategy_exit_uses_only_the_sellable_quantity() {
     apply_buy(&mut book, "600000.SH", 100, 1_000, 5, "2026-10-30").unwrap();
     let closes = BTreeMap::from([("600000.SH".to_string(), 1_000)]);
     // Same day: nothing sellable yet (T+1).
-    let closed = orders_for_day(
-        StrategyId::Steady,
-        &book.positions,
-        &[weak("600000.SH")],
-        book.cash_cents,
-        book.cash_cents,
-        &closes,
-        &closes,
-        &book.sellable,
-    );
+    let closed = orders_for_day(StrategyId::Steady,
+        SlotState { positions: &book.positions, signals: &[weak("600000.SH")], sellable: &book.sellable, cash_cents: book.cash_cents },
+        book.cash_cents, PriceMaps::same(&closes));
     assert!(closed.is_empty());
     settle_overnight(&mut book).unwrap();
     // Next trading day with a clearly negative score: exits.
-    let closed = orders_for_day(
-        StrategyId::Steady,
-        &book.positions,
-        &[weak("600000.SH")],
-        book.cash_cents,
-        book.cash_cents,
-        &closes,
-        &closes,
-        &book.sellable,
-    );
+    let closed = orders_for_day(StrategyId::Steady,
+        SlotState { positions: &book.positions, signals: &[weak("600000.SH")], sellable: &book.sellable, cash_cents: book.cash_cents },
+        book.cash_cents, PriceMaps::same(&closes));
     assert_eq!(closed.len(), 1);
     assert_eq!(closed[0].side, "sell");
     assert_eq!(closed[0].quantity, 100);
@@ -323,16 +295,9 @@ fn a_halted_position_is_not_sold_without_a_tradable_close() {
     // fillable close today. The exit signal must wait for a trading day.
     let closes = BTreeMap::new();
     let valuations = BTreeMap::from([("600000.SH".to_string(), 1_000)]);
-    let orders = orders_for_day(
-        StrategyId::Steady,
-        &book.positions,
-        &[weak("600000.SH")],
-        book.cash_cents,
-        book.cash_cents,
-        &closes,
-        &valuations,
-        &book.sellable,
-    );
+    let orders = orders_for_day(StrategyId::Steady,
+        SlotState { positions: &book.positions, signals: &[weak("600000.SH")], sellable: &book.sellable, cash_cents: book.cash_cents },
+        book.cash_cents, PriceMaps { fill: &closes, trigger: &closes, valuation: &valuations });
     assert!(orders.is_empty(), "a halt must not emit an unfillable sell");
 }
 
@@ -351,16 +316,9 @@ fn a_halted_position_still_occupies_its_slot_budget() {
         ("000001.SZ".to_string(), 8_500),
         ("600000.SH".to_string(), 1_000),
     ]);
-    let orders = orders_for_day(
-        StrategyId::Steady,
-        &book.positions,
-        &[strong("600000.SH")],
-        5_000_000,
-        cash_after_buy,
-        &closes,
-        &valuations,
-        &book.sellable,
-    );
+    let orders = orders_for_day(StrategyId::Steady,
+        SlotState { positions: &book.positions, signals: &[strong("600000.SH")], sellable: &book.sellable, cash_cents: cash_after_buy },
+        5_000_000, PriceMaps { fill: &closes, trigger: &closes, valuation: &valuations });
     assert!(
         orders.is_empty(),
         "a 250,000-cent order is below the 300,000-cent entry floor; \
@@ -415,16 +373,9 @@ fn strategy_does_not_buy_with_cash_reserved_for_the_cash_floor() {
         ..book()
     };
     let closes = BTreeMap::from([("600000.SH".to_string(), 1_000)]);
-    let orders = orders_for_day(
-        StrategyId::Steady,
-        &book.positions,
-        &[strong("600000.SH")],
-        book.cash_cents,
-        book.cash_cents,
-        &closes,
-        &closes,
-        &book.sellable,
-    );
+    let orders = orders_for_day(StrategyId::Steady,
+        SlotState { positions: &book.positions, signals: &[strong("600000.SH")], sellable: &book.sellable, cash_cents: book.cash_cents },
+        book.cash_cents, PriceMaps::same(&closes));
     assert_eq!(orders.len(), 1);
     let amount = orders[0].quantity * 1_000;
     // Cash floor for the steady slot is 10% of the budget.
@@ -440,16 +391,9 @@ fn a_position_too_small_to_clear_commission_is_not_opened() {
         ..book()
     };
     let closes = BTreeMap::from([("600000.SH".to_string(), 1_000)]);
-    let orders = orders_for_day(
-        StrategyId::Steady,
-        &book.positions,
-        &[strong("600000.SH")],
-        book.cash_cents,
-        book.cash_cents,
-        &closes,
-        &closes,
-        &book.sellable,
-    );
+    let orders = orders_for_day(StrategyId::Steady,
+        SlotState { positions: &book.positions, signals: &[strong("600000.SH")], sellable: &book.sellable, cash_cents: book.cash_cents },
+        book.cash_cents, PriceMaps::same(&closes));
     assert!(
         orders.is_empty(),
         "target below min_entry_cents must not open a position"
@@ -468,30 +412,16 @@ fn a_position_stays_put_while_the_score_is_in_the_neutral_band() {
     let closes = BTreeMap::from([("600000.SH".to_string(), 1_000)]);
 
     for (label, entry) in [("neutral", neutral("600000.SH")), ("faintly positive", scored("600000.SH", 10))] {
-        let orders = orders_for_day(
-            StrategyId::Steady,
-            &book.positions,
-            &[entry],
-            book.cash_cents,
-            book.cash_cents,
-            &closes,
-            &closes,
-            &book.sellable,
-        );
+        let orders = orders_for_day(StrategyId::Steady,
+        SlotState { positions: &book.positions, signals: &[entry], sellable: &book.sellable, cash_cents: book.cash_cents },
+        book.cash_cents, PriceMaps::same(&closes));
         assert!(orders.is_empty(), "{label} must not trigger an exit");
     }
 
     // Falls through the exit band: leave.
-    let exit = orders_for_day(
-        StrategyId::Steady,
-        &book.positions,
-        &[weak("600000.SH")],
-        book.cash_cents,
-        book.cash_cents,
-        &closes,
-        &closes,
-        &book.sellable,
-    );
+    let exit = orders_for_day(StrategyId::Steady,
+        SlotState { positions: &book.positions, signals: &[weak("600000.SH")], sellable: &book.sellable, cash_cents: book.cash_cents },
+        book.cash_cents, PriceMaps::same(&closes));
     assert_eq!(exit.len(), 1);
     assert_eq!(exit[0].side, "sell");
 }
@@ -503,16 +433,9 @@ fn buy_plan_leaves_room_for_the_minimum_commission() {
         ..book()
     };
     let closes = BTreeMap::from([("600000.SH".to_string(), 1)]);
-    let orders = orders_for_day(
-        StrategyId::Steady,
-        &book.positions,
-        &[strong("600000.SH")],
-        1_000_000,
-        book.cash_cents,
-        &closes,
-        &closes,
-        &book.sellable,
-    );
+    let orders = orders_for_day(StrategyId::Steady,
+        SlotState { positions: &book.positions, signals: &[strong("600000.SH")], sellable: &book.sellable, cash_cents: book.cash_cents },
+        1_000_000, PriceMaps::same(&closes));
     assert!(orders.is_empty());
 }
 
@@ -739,17 +662,10 @@ fn a_declining_market_refuses_new_entries_even_on_a_strong_score() {
     let policy = SlotPolicy::for_strategy_in(StrategyId::Aggressive, MarketRegime::Declining);
     let signals = vec![strong("600000.SH")];
     let closes = BTreeMap::from([("600000.SH".to_string(), 1_000)]);
-    let orders = orders_for_day_in(
-        StrategyId::Aggressive,
+    let orders = orders_for_day_in(StrategyId::Aggressive,
         &policy,
-        &[],
-        &signals,
-        1_000_000,
-        1_000_000,
-        &closes,
-        &closes,
-        &[],
-    );
+        SlotState { positions: &[], signals: &signals, sellable: &[], cash_cents: 1_000_000 },
+        1_000_000, PriceMaps::same(&closes));
     assert!(orders.is_empty(), "no entries in a declining market");
 }
 
@@ -759,17 +675,10 @@ fn choppy_still_enters_on_a_score_above_the_raised_bar() {
     let closes = BTreeMap::from([("600000.SH".to_string(), 1_000)]);
     // Exactly at the old threshold: refused, the bar moved.
     let marginal = vec![scored("600000.SH", ENTRY_SCORE + 5)];
-    let orders = orders_for_day_in(
-        StrategyId::Aggressive,
+    let orders = orders_for_day_in(StrategyId::Aggressive,
         &policy,
-        &[],
-        &marginal,
-        1_000_000,
-        1_000_000,
-        &closes,
-        &closes,
-        &[],
-    );
+        SlotState { positions: &[], signals: &marginal, sellable: &[], cash_cents: 1_000_000 },
+        1_000_000, PriceMaps::same(&closes));
     assert!(orders.is_empty(), "a marginal break is not worth taking in a range");
 
     // Comfortably above the raised bar: taken. The budget is large enough
@@ -777,17 +686,10 @@ fn choppy_still_enters_on_a_score_above_the_raised_bar() {
     // market a small slot correctly skips the order as not worth the
     // commission, which is covered separately.
     let strong_signal = vec![scored("600000.SH", CHOPPY_ENTRY_SCORE + 10)];
-    let orders = orders_for_day_in(
-        StrategyId::Aggressive,
+    let orders = orders_for_day_in(StrategyId::Aggressive,
         &policy,
-        &[],
-        &strong_signal,
-        10_000_000,
-        10_000_000,
-        &closes,
-        &closes,
-        &[],
-    );
+        SlotState { positions: &[], signals: &strong_signal, sellable: &[], cash_cents: 10_000_000 },
+        10_000_000, PriceMaps::same(&closes));
     assert_eq!(orders.len(), 1);
     assert_eq!(orders[0].side, "buy");
 }
@@ -801,17 +703,10 @@ fn choppy_still_exits_a_position_whose_score_turned() {
     apply_buy(&mut book, "600000.SH", 100, 1_000, 5, "2026-10-30").unwrap();
     settle_overnight(&mut book).unwrap();
     let closes = BTreeMap::from([("600000.SH".to_string(), 1_010)]);
-    let orders = orders_for_day_in(
-        StrategyId::Aggressive,
+    let orders = orders_for_day_in(StrategyId::Aggressive,
         &policy,
-        &book.positions,
-        &[weak("600000.SH")],
-        book.cash_cents,
-        book.cash_cents,
-        &closes,
-        &closes,
-        &book.sellable,
-    );
+        SlotState { positions: &book.positions, signals: &[weak("600000.SH")], sellable: &book.sellable, cash_cents: book.cash_cents },
+        book.cash_cents, PriceMaps::same(&closes));
     assert_eq!(orders.len(), 1);
     assert_eq!(orders[0].side, "sell");
 }
@@ -824,17 +719,10 @@ fn declining_still_runs_the_hard_stop() {
     settle_overnight(&mut book).unwrap();
     // 8% below cost: past the aggressive 7% stop, but the score is neutral.
     let closes = BTreeMap::from([("600000.SH".to_string(), 920)]);
-    let orders = orders_for_day_in(
-        StrategyId::Aggressive,
+    let orders = orders_for_day_in(StrategyId::Aggressive,
         &policy,
-        &book.positions,
-        &[neutral("600000.SH")],
-        book.cash_cents,
-        book.cash_cents,
-        &closes,
-        &closes,
-        &book.sellable,
-    );
+        SlotState { positions: &book.positions, signals: &[neutral("600000.SH")], sellable: &book.sellable, cash_cents: book.cash_cents },
+        book.cash_cents, PriceMaps::same(&closes));
     assert_eq!(orders.len(), 1);
     assert_eq!(orders[0].reason, "stop_loss");
 }
@@ -847,16 +735,9 @@ fn choppy_small_slot_skips_an_order_that_cannot_pay_its_commission() {
     let policy = SlotPolicy::for_strategy_in(StrategyId::Aggressive, MarketRegime::Choppy);
     let closes = BTreeMap::from([("600000.SH".to_string(), 1_000)]);
     let signals = vec![scored("600000.SH", CHOPPY_ENTRY_SCORE + 10)];
-    let orders = orders_for_day_in(
-        StrategyId::Aggressive,
+    let orders = orders_for_day_in(StrategyId::Aggressive,
         &policy,
-        &[],
-        &signals,
-        1_000_000,
-        1_000_000,
-        &closes,
-        &closes,
-        &[],
-    );
+        SlotState { positions: &[], signals: &signals, sellable: &[], cash_cents: 1_000_000 },
+        1_000_000, PriceMaps::same(&closes));
     assert!(orders.is_empty());
 }

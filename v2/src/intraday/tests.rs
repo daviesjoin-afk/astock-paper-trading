@@ -1339,7 +1339,7 @@ fn a_missing_volume_factor_contributes_zero_not_full_penalty() {
     let mid_eval = super::decision::evaluate_quote(Some(&mid), Slot::Steady, None, "600000.SH");
     let _ = (ranged, mid_eval);
     assert!(
-        absent.score >= scored.score - 0,
+        absent.score >= scored.score,
         "absence of the range must not drag the score below a weak-but-real ratio"
     );
 }
@@ -2135,14 +2135,14 @@ fn research_weak_buffer_applies_to_an_ai_buy_below_the_new_threshold() {
 #[test]
 fn research_strong_relief_can_grab_a_near_threshold_opportunity() {
     use super::ResearchEntryPolicy::StrongEntryRelief;
-    let scanned = (1051..1090).map(|price| {
+    let mut scanned = (1051..1090).map(|price| {
         let sample = quote("600000.SH", price, 1000);
         let score = super::evaluate_quote(Some(&sample), Slot::Steady, None, "600000.SH").score;
         (sample, score)
     });
     let entry = Slot::Steady.thresholds().0;
-    let (near, _) = scanned.filter(|(_, score)| (entry - 15..entry).contains(score))
-        .next().expect("a fixture just below the normal entry threshold");
+    let (near, _) = scanned.find(|(_, score)| (entry - 15..entry).contains(score))
+        .expect("a fixture just below the normal entry threshold");
     let round = request("strong-relief", "2026-11-20T09:30:00+08:00", vec![near]);
     let mut control = store();
     let mut candidate = store();

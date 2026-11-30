@@ -555,11 +555,13 @@ impl PriceSet {
                     // A bar row carries no name, so the board prefix decides
                     // the band: no ST knowledge at this layer.
                     None,
-                    row.prev_close_cents,
-                    row.open_cents,
-                    row.high_cents,
-                    row.low_cents,
-                    row.price_cents,
+                    super::SessionBar {
+                        prev_close_cents: row.prev_close_cents,
+                        open_cents: row.open_cents,
+                        high_cents: row.high_cents,
+                        low_cents: row.low_cents,
+                        close_cents: row.price_cents,
+                    },
                     row.tradable,
                 ),
             };

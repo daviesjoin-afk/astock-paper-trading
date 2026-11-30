@@ -74,11 +74,27 @@ pub fn daily_limit_bps_for(symbol: &str, name: Option<&str>) -> i64 {
     board_limit
 }
 
+/// One session's prices, as the seal test needs them.
+///
+/// The five numbers always travel together and mean nothing apart: a high
+/// compared against a different session's low is still "a price", so passing
+/// them positionally let a caller mix two sessions without the compiler
+/// objecting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionBar {
+    /// The exchange's own previous close, which sets today's bands.
+    pub prev_close_cents: i64,
+    pub open_cents: i64,
+    pub high_cents: i64,
+    pub low_cents: i64,
+    pub close_cents: i64,
+}
+
 /// Decide from one session's OHLC whether each side could fill.
 ///
 /// A sealed limit-down session is one where the day never traded above its own
 /// low (a single price for the whole session) and that price sits at the
-/// limit. The same test mirrored gives a sealed limit-up. `prev_close_cents`
+/// limit. The same test mirrored gives a sealed limit-up. `bar.prev_close_cents`
 /// must be the exchange's own previous close: without it a 10-for-5 dividend
 /// looks like a limit-down and would block every sale for a day.
 ///
@@ -87,13 +103,16 @@ pub fn daily_limit_bps_for(symbol: &str, name: Option<&str>) -> i64 {
 pub fn tradeability(
     symbol: &str,
     name: Option<&str>,
-    prev_close_cents: i64,
-    open_cents: i64,
-    high_cents: i64,
-    low_cents: i64,
-    close_cents: i64,
+    bar: SessionBar,
     tradable: bool,
 ) -> Tradeability {
+    let SessionBar {
+        prev_close_cents,
+        open_cents,
+        high_cents,
+        low_cents,
+        close_cents,
+    } = bar;
     if !tradable || prev_close_cents <= 0 || open_cents <= 0 || high_cents <= 0 || low_cents <= 0 {
         return Tradeability::OPEN;
     }

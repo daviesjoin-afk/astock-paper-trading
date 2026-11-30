@@ -402,26 +402,38 @@ pub fn signal(strategy: StrategyId, bars: &[Bar]) -> Result<Option<String>, Rule
     Ok((scored.score >= ENTRY_SCORE).then(|| scored.reason.to_string()))
 }
 
+/// One slot's book and its evidence for one session.
+///
+/// `positions`, `sellable`, `cash_cents` and `signals` describe the same slot
+/// at the same moment and are always read together: a position with no
+/// sellable row is T+1-locked, and a signal for a name the slot holds is an
+/// exit while the same signal for an unheld name is an entry. Passing them as
+/// four independent arguments let a caller pair one slot's positions with
+/// another slot's sellable list -- a mistake no type would catch, because all
+/// four are ordinary slices and integers.
+pub struct SlotState<'a> {
+    pub positions: &'a [Position],
+    /// This session's per-symbol scores. A symbol absent here had no bar.
+    pub signals: &'a [(String, SignalScore)],
+    /// Share lots that may be sold today (T+1 already applied).
+    pub sellable: &'a [super::Sellable],
+    /// Cash the slot actually owns, which bounds a buy independently of its
+    /// equity-derived target.
+    pub cash_cents: i64,
+}
+
 pub fn orders_for_day(
     strategy: StrategyId,
-    positions: &[Position],
-    signals: &[(String, SignalScore)],
+    state: SlotState<'_>,
     budget_cents: i64,
-    cash_cents: i64,
-    closes: &std::collections::BTreeMap<String, i64>,
-    valuations: &std::collections::BTreeMap<String, i64>,
-    sellable: &[super::Sellable],
+    prices: PriceMaps<'_>,
 ) -> Vec<Order> {
     orders_for_day_in(
         strategy,
         &SlotPolicy::for_strategy(strategy),
-        positions,
-        signals,
+        state,
         budget_cents,
-        cash_cents,
-        closes,
-        valuations,
-        sellable,
+        prices,
     )
 }
 
@@ -431,44 +443,74 @@ pub fn orders_for_day(
 /// `entry_score`) as well as the per-slot sizing rules, so the exit path and
 /// the sizing path stay in one place instead of being re-derived at the call
 /// site from a regime the caller happened to compute.
-#[allow(clippy::too_many_arguments)]
 pub fn orders_for_day_in(
     strategy: StrategyId,
     policy: &SlotPolicy,
-    positions: &[Position],
-    signals: &[(String, SignalScore)],
+    state: SlotState<'_>,
     budget_cents: i64,
-    cash_cents: i64,
-    closes: &std::collections::BTreeMap<String, i64>,
-    valuations: &std::collections::BTreeMap<String, i64>,
-    sellable: &[super::Sellable],
+    prices: PriceMaps<'_>,
 ) -> Vec<Order> {
-    orders_for_day_in_split(
-        strategy, policy, positions, signals, budget_cents, cash_cents, closes, closes,
-        valuations, sellable,
-    )
+    orders_for_day_in_split(strategy, policy, state, budget_cents, prices)
+}
+
+/// The per-symbol prices an order decision reads, each answering a different
+/// question about the same name.
+///
+/// They were three `BTreeMap<String, i64>` arguments in a row, and every call
+/// site passed them as `&closes, &closes, &closes` because with one price map
+/// they are all the same value. That is exactly the position at which a
+/// two-map call (the next-session book) gets one of them swapped and still
+/// compiles: all three are the same type, and the mistake is invisible until
+/// a stop fires on today's close or a position is valued at the price it
+/// would fill at. Naming each map is the cheapest guard against that.
+#[derive(Clone, Copy)]
+pub struct PriceMaps<'a> {
+    /// Today's tradable close: prices every order and decides whether the
+    /// name can trade at all.
+    pub fill: &'a std::collections::BTreeMap<String, i64>,
+    /// The previous session's close, used only for the hard stop.
+    pub trigger: &'a std::collections::BTreeMap<String, i64>,
+    /// What a held position is worth when sizing a new order against it.
+    pub valuation: &'a std::collections::BTreeMap<String, i64>,
+}
+
+impl<'a> PriceMaps<'a> {
+    /// One map for all three: the same-close book, where the decision and the
+    /// fill see the same session.
+    pub fn same(map: &'a std::collections::BTreeMap<String, i64>) -> Self {
+        Self {
+            fill: map,
+            trigger: map,
+            valuation: map,
+        }
+    }
 }
 
 /// Orders whose stop trigger and fill price come from different sessions.
 ///
-/// `fill_closes` is today's tradable close: it prices every order and decides
-/// whether the name can trade at all. `trigger_closes` is the previous
+/// `prices.fill` is today's tradable close: it prices every order and decides
+/// whether the name can trade at all. `prices.trigger` is the previous
 /// session's close, used only for the hard stop. Separating them is what makes
 /// a next-session model honest: the decision that produced the order could not
 /// see the price it fills at. With both maps equal this is the same-close book.
-#[allow(clippy::too_many_arguments)]
 pub fn orders_for_day_in_split(
     strategy: StrategyId,
     policy: &SlotPolicy,
-    positions: &[Position],
-    signals: &[(String, SignalScore)],
+    state: SlotState<'_>,
     budget_cents: i64,
-    cash_cents: i64,
-    fill_closes: &std::collections::BTreeMap<String, i64>,
-    trigger_closes: &std::collections::BTreeMap<String, i64>,
-    valuations: &std::collections::BTreeMap<String, i64>,
-    sellable: &[super::Sellable],
+    prices: PriceMaps<'_>,
 ) -> Vec<Order> {
+    let SlotState {
+        positions,
+        signals,
+        sellable,
+        cash_cents,
+    } = state;
+    let PriceMaps {
+        fill: fill_closes,
+        trigger: trigger_closes,
+        valuation: valuations,
+    } = prices;
     let mut orders = Vec::new();
     let held: std::collections::BTreeSet<&str> =
         positions.iter().map(|item| item.symbol.as_str()).collect();

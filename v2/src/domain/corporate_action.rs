@@ -348,7 +348,7 @@ mod tests {
     #[test]
     fn an_unpriceable_event_is_reported_not_assumed_away() {
         let event = action("2026-06-26", 0, 10, 0);
-        let series = AdjustmentSeries::build(&[event.clone()], |_| None).unwrap();
+        let series = AdjustmentSeries::build(std::slice::from_ref(&event), |_| None).unwrap();
         assert!(!series.is_complete());
         assert_eq!(series.unpriceable_days(), ["2026-06-26".to_string()]);
         // No factor means no adjustment: better an unadjusted close that is

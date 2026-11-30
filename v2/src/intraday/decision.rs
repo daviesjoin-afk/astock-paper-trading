@@ -232,7 +232,11 @@ impl AiApplication {
 
 /// Explicit factors from one snapshot. `None` means the input did not carry
 /// the fact; no zero, previous close, volume or amount is substituted for it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `Default` is derived rather than written out: every field's default is its
+/// own type's (`None`, `0`, `false`, empty), which is exactly "no factor was
+/// measurable", so the hand-written impl said nothing the derive does not.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FactorBreakdown {
     pub momentum_prev_close_bps: Option<i64>,
     pub momentum_open_bps: Option<i64>,
@@ -249,28 +253,6 @@ pub struct FactorBreakdown {
     pub history_len: usize,
     pub used_history: bool,
     pub notes: Vec<String>,
-}
-
-impl Default for FactorBreakdown {
-    fn default() -> Self {
-        Self {
-            momentum_prev_close_bps: None,
-            momentum_open_bps: None,
-            intraday_position_bps: None,
-            volume_ratio_bps: None,
-            amplitude_bps: None,
-            limit_distance_bps: None,
-            kbar_body_bps: None,
-            kbar_range_bps: None,
-            kbar_lower_wick_bps: None,
-            kbar_upper_wick_bps: None,
-            kbar_shift_bps: None,
-            trend_bps: None,
-            history_len: 0,
-            used_history: false,
-            notes: Vec::new(),
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1229,7 +1211,7 @@ mod tests {
         };
         let factors = factor_breakdown(&quote);
         assert!(factors.trend_bps.is_none());
-        assert!(factors.used_history == false);
+        assert!(!factors.used_history);
         assert!(factors.notes.iter().any(|note| note.contains("no_trailing_history")));
         assert!(factors.notes.iter().any(|note| note == "amount_audit_only"));
         assert!(factors.momentum_prev_close_bps.is_some());

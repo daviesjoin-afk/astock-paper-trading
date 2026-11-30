@@ -135,7 +135,7 @@ pub fn classify(index_closes: &[i64], advancing_share: Option<i64>) -> RegimeVie
     let regime = if separation_bps <= DECLINE_SEPARATION_BPS {
         MarketRegime::Declining
     } else if separation_bps >= TREND_SEPARATION_BPS
-        && breadth_bps.map_or(true, |breadth| breadth >= TREND_BREADTH_BPS)
+        && breadth_bps.is_none_or(|breadth| breadth >= TREND_BREADTH_BPS)
     {
         MarketRegime::Trending
     } else {

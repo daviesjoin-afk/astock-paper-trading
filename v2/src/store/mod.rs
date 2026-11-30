@@ -13,7 +13,7 @@ use crate::domain::{
     initial_split, orders_for_day_in_split, performance_curve, propose, score, score_signal_adjusted, settle_overnight, AccountSpec,
     AccountView, AdjustmentBook, AdvanceResult, DayRun, IndexedPriceSet, PositionView, PriceCoverage, PriceSet,
     PerformanceInput, PerformancePoint, Rebalance, RegimeView, RuleError, SignalScore, SlotBook, SlotPolicy, SlotSpec, SlotView,
-    StrategyId, Trade,
+    PriceMaps, SlotState, StrategyId, Trade,
 };
 
 pub const SCHEMA_VERSION: i64 = 2;
@@ -1014,31 +1014,36 @@ impl Store {
         day: &str,
         slot: &str,
     ) -> StoreResult<Option<crate::domain::AiAdjustment>> {
-        let row: Option<(String, i64, i64, i64, String, i64, String, String, String, String, i64)> =
-            self.conn
-                .query_row(
-                    "SELECT bias, entry_delta, weight_delta_bps, position_delta,                      blocked_symbols, confidence, reason, source, model, clamped, applied                      FROM ai_observation WHERE account_id=? AND day=? AND slot=?",
-                    params![account_id, day, slot],
-                    |row| {
-                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?,
-                            row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?,
-                            row.get(8)?, row.get(9)?, row.get(10)?))
-                    },
-                )
-                .optional()?;
-        Ok(row.map(|(bias, entry, weight, position, blocked, confidence, reason,
-                    source, model, clamped, _applied)| crate::domain::AiAdjustment {
-            bias,
-            entry_delta: entry,
-            weight_delta_bps: weight,
-            position_delta: position,
-            blocked_symbols: serde_json::from_str(&blocked).unwrap_or_default(),
-            confidence,
-            reason,
-            source,
-            model,
-            clamped: serde_json::from_str(&clamped).unwrap_or_default(),
-        }))
+        // Built inside the row callback rather than assembled from a
+        // ten-element tuple: three of these columns are `i64` and two are JSON
+        // strings, so a positional tuple put "confidence" and "position_delta"
+        // one slot apart with nothing to catch a swap.
+        let row = self
+            .conn
+            .query_row(
+                "SELECT bias, entry_delta, weight_delta_bps, position_delta, \
+                 blocked_symbols, confidence, reason, source, model, clamped, applied \
+                 FROM ai_observation WHERE account_id=? AND day=? AND slot=?",
+                params![account_id, day, slot],
+                |row| {
+                    let blocked: String = row.get(4)?;
+                    let clamped: String = row.get(9)?;
+                    Ok(crate::domain::AiAdjustment {
+                        bias: row.get(0)?,
+                        entry_delta: row.get(1)?,
+                        weight_delta_bps: row.get(2)?,
+                        position_delta: row.get(3)?,
+                        blocked_symbols: serde_json::from_str(&blocked).unwrap_or_default(),
+                        confidence: row.get(5)?,
+                        reason: row.get(6)?,
+                        source: row.get(7)?,
+                        model: row.get(8)?,
+                        clamped: serde_json::from_str(&clamped).unwrap_or_default(),
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
     }
 
     pub fn last_settled_day(&self, account_id: &str) -> StoreResult<Option<String>> {
@@ -1502,14 +1507,18 @@ impl Store {
             let orders = orders_for_day_in_split(
                 slot,
                 &policy,
-                &book.positions,
-                &signals,
+                SlotState {
+                    positions: &book.positions,
+                    signals: &signals,
+                    sellable: &book.sellable,
+                    cash_cents: book.cash_cents,
+                },
                 budget,
-                book.cash_cents,
-                &closes,
-                &trigger_closes,
-                &valuations,
-                &book.sellable,
+                PriceMaps {
+                    fill: &closes,
+                    trigger: &trigger_closes,
+                    valuation: &valuations,
+                },
             );
             for order in orders {
                 let price = closes
@@ -2463,7 +2472,7 @@ mod tests {
         // official close disappears from every `adjust='none'` read.
         let mut store = Store::open(":memory:").unwrap();
         let official = bar("600000.SH", "2026-11-10", 1_020, 1_010);
-        store.upsert_bars(&[official.clone()]).unwrap();
+        store.upsert_bars(std::slice::from_ref(&official)).unwrap();
 
         let mut live = official.clone();
         live.close_cents = 1_055;
@@ -2486,7 +2495,6 @@ mod tests {
         assert_eq!(row.price_cents, 1_030);
     }
 
-    #[test]
     #[test]
     fn corporate_actions_load_and_price_against_the_prior_close() {
         // Ten shares at 20.00, then a 10-for-10 bonus: the ex-price is 10.00 and
