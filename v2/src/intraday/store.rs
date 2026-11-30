@@ -1851,16 +1851,15 @@ fn run_round_tx(
         }
     }
 
-    let trades = execute_signals(
+    let context = RoundContext {
         transaction,
         request,
         ai,
-        &signals,
-        &quote_by_symbol,
-        &marks,
-        books,
+        quote_by_symbol: &quote_by_symbol,
+        marks: &marks,
         created_at,
-    )?;
+    };
+    let trades = execute_signals(&context, &signals, books)?;
     let mut ai_audit = ai.clone();
     if let Some(baseline) = &baseline {
         let sides: BTreeMap<_, _> = baseline
@@ -2147,16 +2146,31 @@ fn swap_out_candidate(
     weakest.map(|(symbol, _)| symbol)
 }
 
+/// The immutable facts one round passes to every step that touches it.
+///
+/// These travelled as five separate arguments through `execute_signals` and
+/// `run_round_tx` (clippy counted 8 and 9), which made a call site unreadable and
+/// any new fact a change to every signature. They are one thing: the round being
+/// executed. `books` stays out because it is the mutable ledger the steps act on.
+struct RoundContext<'a> {
+    transaction: &'a Transaction<'a>,
+    request: &'a RunRoundRequest,
+    ai: &'a AiApplication,
+    quote_by_symbol: &'a BTreeMap<&'a str, &'a Quote>,
+    marks: &'a BTreeMap<String, i64>,
+    created_at: &'a str,
+}
+
 fn execute_signals(
-    transaction: &Transaction<'_>,
-    request: &RunRoundRequest,
-    ai: &AiApplication,
+    context: &RoundContext<'_>,
     signals: &[DecisionSignal],
-    quote_by_symbol: &BTreeMap<&str, &Quote>,
-    marks: &BTreeMap<String, i64>,
     books: &mut [SlotBook; 2],
-    created_at: &str,
 ) -> IntradayResult<Vec<TradeRecord>> {
+    // Destructuring a reference yields references to references; the helpers
+    // below want the values, so the loop rebinds them once here.
+    let RoundContext { transaction, request, ai, quote_by_symbol, marks, created_at } = context;
+    let (transaction, request, ai, quote_by_symbol, marks, created_at) =
+        (*transaction, *request, *ai, *quote_by_symbol, *marks, *created_at);
     let mut out = Vec::new();
 
     // A decided order that produced no fill must leave its reason on the
