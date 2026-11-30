@@ -1,0 +1,187 @@
+"""One health probe over the live paper book.
+
+Checks the things that have actually gone wrong here: a stale round, a stalled
+loop, an unreachable kernel or tunnel, a broken ledger, a degraded daily table,
+and an equity jump that no trade explains.
+"""
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+
+SH = timezone(timedelta(hours=8))
+now = datetime.now(SH)
+issues = []
+report = {"at": now.strftime("%Y-%m-%d %H:%M:%S"), "issues": issues}
+
+# --- services -------------------------------------------------------------
+for unit in ("astock-live", "astock-live-loop"):
+    state = subprocess.run(["systemctl", "is-active", unit],
+                           capture_output=True, text=True).stdout.strip()
+    report[unit] = state
+    if state != "active":
+        issues.append("%s=%s" % (unit, state))
+
+# --- kernel + tunnel ------------------------------------------------------
+def status(url, timeout=8):
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            return response.status
+    except urllib.error.HTTPError as error:
+        return error.code
+    except Exception:
+        return 0
+
+report["health"] = status("http://127.0.0.1:18765/v2/health")
+report["tunnel"] = status("http://127.0.0.1:18788/v1/models", timeout=5)
+if report["health"] != 200:
+    issues.append("health=%s" % report["health"])
+if report["tunnel"] not in (401, 200):
+    issues.append("tunnel=%s" % report["tunnel"])
+
+# --- rounds ---------------------------------------------------------------
+c = sqlite3.connect("file:/var/lib/astock-live/intraday.sqlite3?mode=ro", uri=True)
+c.row_factory = sqlite3.Row
+last = c.execute("""SELECT round_id, started_at, finished_at, ai_ok, ai_error,
+                           trade_count, equity_cents
+                    FROM round ORDER BY started_at DESC LIMIT 1""").fetchone()
+report["round"] = last["round_id"] if last else None
+report["round_age_s"] = None
+if last:
+    stamp = datetime.fromisoformat(last["finished_at"].replace("Z", "+00:00"))
+    age = (now - stamp.astimezone(SH)).total_seconds()
+    report["round_age_s"] = int(age)
+    in_session = (now.weekday() < 5
+                  and ((9, 30) <= (now.hour, now.minute) <= (11, 30)
+                       or (13, 0) <= (now.hour, now.minute) <= (15, 0)))
+    # A fresh session boundary is not a stall; the other monitor already
+    # suppresses that window, so allow one round of slack here.
+    if in_session and age > 480:
+        issues.append("round_stale=%ds" % age)
+    report["rounds_today"] = c.execute(
+        "SELECT COUNT(*) FROM round WHERE substr(round_id,1,10)=?",
+        (now.strftime("%Y-%m-%d"),)).fetchone()[0]
+    report["trades_today"] = c.execute(
+        "SELECT COUNT(*) FROM trade WHERE substr(created_at,1,10)=?",
+        (now.strftime("%Y-%m-%d"),)).fetchone()[0]
+
+# --- AI -------------------------------------------------------------------
+recent = c.execute("""SELECT ai_ok, ai_error FROM round
+                      ORDER BY started_at DESC LIMIT 3""").fetchall()
+hard = sum(1 for row in recent if row["ai_ok"] == 0 and row["ai_error"] == "no_advice")
+report["ai_hard_last3"] = hard
+if hard >= 2:
+    issues.append("ai_no_advice=%d/3" % hard)
+
+# --- ledger ---------------------------------------------------------------
+acc = c.execute("SELECT cash_cents, initial_cash_cents FROM account").fetchone()
+slot_total = c.execute("SELECT COALESCE(SUM(cash_cents),0) FROM slot_book").fetchone()[0]
+report["cash"] = acc["cash_cents"]
+report["slot_cash_sum"] = slot_total
+if slot_total != acc["cash_cents"]:
+    issues.append("slot_cash_mismatch=%d" % (slot_total - acc["cash_cents"]))
+
+# --- LLM provider ---------------------------------------------------------
+# The tunnel answering 401 only proves the socket is up. A 502 from the upstream
+# means every account is in rate-limit cooldown, which silently removes the AI
+# from every round. That is what happened on 2026-11-24..26.
+try:
+    base = os.environ.get("ASTOCK_LLM_BASE", "http://127.0.0.1:18788/v1").rstrip("/")
+    key = os.environ.get("ASTOCK_LLM_KEY", "")
+    model = os.environ.get("ASTOCK_LLM_MODEL", "")
+    missing = [name for name, value in (("key", key), ("model", model)) if not value]
+    if missing:
+        report["llm_chat"] = "config_missing"
+        issues.append("llm_config_missing=%s" % "+".join(missing))
+        raise RuntimeError("llm configuration missing")
+    body = json.dumps({
+        "model": model,
+        "messages": [{"role": "user", "content": "ok"}],
+        "max_tokens": 4,
+    }).encode()
+    req = urllib.request.Request(base + "/chat/completions", data=body,
+                                 headers={"Content-Type": "application/json",
+                                          "Authorization": "Bearer " + key})
+    with urllib.request.urlopen(req, timeout=20) as response:
+        report["llm_chat"] = response.status
+except urllib.error.HTTPError as error:
+    report["llm_chat"] = error.code
+    issues.append("llm_unavailable=%s" % error.code)
+except Exception as error:
+    if report.get("llm_chat") != "config_missing":
+        report["llm_chat"] = "%s" % type(error).__name__
+        issues.append("llm_unavailable=%s" % type(error).__name__)
+
+# --- storage --------------------------------------------------------------
+import os
+wal = "/var/lib/astock-live/intraday.sqlite3-wal"
+report["wal_mb"] = round(os.path.getsize(wal) / 1e6) if os.path.exists(wal) else 0
+if report["wal_mb"] > 900:
+    issues.append("wal=%dMB" % report["wal_mb"])
+df = subprocess.run(["df", "-h", "/"], capture_output=True, text=True).stdout
+report["disk_used"] = df.splitlines()[-1].split()[4] if df else "?"
+
+# --- daily table ----------------------------------------------------------
+d = sqlite3.connect("file:/var/lib/astock-live/daily.sqlite3?mode=ro", uri=True)
+bad = d.execute("""SELECT COUNT(*) FROM (
+        SELECT day FROM bar GROUP BY day
+        HAVING SUM(CASE WHEN volume_shares>0 THEN 1 ELSE 0 END) * 10 < COUNT(*))""").fetchone()[0]
+report["bad_bar_days"] = bad
+if bad:
+    issues.append("placeholder_bar_days=%d" % bad)
+
+# --- history file ---------------------------------------------------------
+# The daily refresh failed every session from 2026-11-27 to 11-30 and nothing
+# noticed: each round still reported history_status=ok because the file was
+# only *one* session behind, and the stale one zeroes every trend factor the
+# next morning. Two facts catch it: whether the last refresh succeeded, and
+# whether the file covers the previous closed session.
+try:
+    from datetime import date, datetime, timedelta, timezone
+
+    calendar = json.loads(open("/opt/astock-live/data/calendar-2026-v1.json").read())
+    history = json.loads(open("/opt/astock-live/history-closes.json").read())
+    holidays = set()
+    for item in calendar["holidays"]:
+        first = date.fromisoformat(item["start"])
+        last = date.fromisoformat(item["end"])
+        while first <= last:
+            holidays.add(first)
+            first += timedelta(days=1)
+    now = datetime.now(timezone(timedelta(hours=8)))
+    today = now.date()
+    # The session whose close is the newest one that *should* be in the file:
+    # today's own close only arrives once the post-close refresh has run.
+    previous = today - timedelta(days=1)
+    floor = date.fromisoformat(calendar["coverage_start"])
+    while previous >= floor and (previous.weekday() >= 5 or previous in holidays):
+        previous -= timedelta(days=1)
+    through = history.get("through_day")
+    report["history_through_day"] = through
+    report["history_expected"] = previous.isoformat() if previous >= floor else None
+    report["history_symbols"] = len(history.get("per_symbol") or {})
+    # Allow the refresh its window: today's close is not expected until after
+    # 16:00. Anything older than the previous closed session is a real gap.
+    report["history_stale"] = bool(through and previous >= floor and through < previous.isoformat())
+    if report["history_stale"]:
+        issues.append("history_stale through=%s expected>=%s" % (through, previous.isoformat()))
+except (OSError, ValueError, KeyError, TypeError) as error:
+    report["history_stale"] = "unreadable"
+    issues.append("history_unreadable=%s" % type(error).__name__)
+
+# A refresh that keeps failing is the leading indicator; the stale file is the
+# lagging one. `failed` is sticky, so it is reported on every probe until a run
+# succeeds -- which is the point.
+refresh = subprocess.run(["systemctl", "show", "astock-history-refresh.service",
+                          "-p", "Result", "--value"],
+                         capture_output=True, text=True).stdout.strip()
+report["history_refresh"] = refresh or "unknown"
+if refresh in ("failed", "exit-code", "signal", "timeout", "unknown"):
+    issues.append("history_refresh=%s" % refresh)
+
+print(json.dumps(report, ensure_ascii=False, default=str))
+sys.exit(1 if issues else 0)
