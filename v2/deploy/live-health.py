@@ -183,5 +183,61 @@ report["history_refresh"] = refresh or "unknown"
 if refresh in ("failed", "exit-code", "signal", "timeout", "unknown"):
     issues.append("history_refresh=%s" % refresh)
 
+# --- evolution pipeline ---------------------------------------------------
+# The daily close research has run every session and produced proposals every
+# time, yet nothing ever advanced, and that was invisible: a proposal only
+# becomes a trial when an archive exists for its formation day *and* for a later
+# day, and a trial only accumulates evidence on days whose market state matches
+# the policy. A `weak_entry_buffer` policy cannot move a risk_on session, so a
+# trial can collect for months with a zero difference on both arms.
+#
+# Two facts make that visible: whether a candidate is stuck without enough
+# effective days, and whether the newest review produced any candidate at all.
+try:
+    import glob as _glob
+
+    root = "/var/lib/astock-live-evolution"
+    trials = []
+    for trial_path in sorted(_glob.glob(root + "/trials/*.json")):
+        try:
+            trial = json.loads(open(trial_path).read())
+        except (OSError, ValueError):
+            continue
+        trials.append(trial)
+    collecting = [t for t in trials if t.get("status") == "collecting"]
+    blocked = [t for t in trials if t.get("status") == "blocked"]
+    report["evolution_trials"] = len(trials)
+    report["evolution_collecting"] = len(collecting)
+    # The most advanced trial decides whether the pipeline is making progress.
+    best = None
+    for trial in collecting:
+        effective = trial.get("forward_days") or 0
+        required = trial.get("required_days") or 0
+        flat = trial.get("flat_forward_days") or 0
+        if best is None or effective > best[1]:
+            best = (trial.get("candidate_id"), effective, required, flat,
+                    str((trial.get("policy") or {}).get("kind")))
+    if best is not None:
+        report["evolution_best"] = {"candidate": best[0], "effective_days": best[1],
+                                    "required_days": best[2], "flat_days": best[3],
+                                    "policy": best[4]}
+    reviews = sorted(_glob.glob(root + "/reviews/*.json"))
+    if reviews:
+        newest = json.loads(open(reviews[-1]).read())
+        candidates = ((newest.get("model_review") or {}).get("candidates") or [])
+        report["evolution_newest_review"] = reviews[-1].rsplit("/", 1)[-1][:-5]
+        report["evolution_candidates"] = len(candidates)
+        report["evolution_review_status"] = newest.get("model_review_status")
+    # Blocked for a week with no effective day is a policy/market mismatch, not
+    # a waiting problem, and only a human decision can change the policy set.
+    if collecting:
+        stalled = [t for t in collecting
+                   if (t.get("forward_days") or 0) == 0
+                   and (t.get("flat_forward_days") or 0) >= 5]
+        if stalled:
+            issues.append("evolution_no_effective_days=%d" % len(stalled))
+except (OSError, ValueError, KeyError, TypeError) as error:
+    report["evolution"] = "unreadable:%s" % type(error).__name__
+
 print(json.dumps(report, ensure_ascii=False, default=str))
 sys.exit(1 if issues else 0)
