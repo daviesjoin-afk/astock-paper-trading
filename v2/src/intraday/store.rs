@@ -172,6 +172,58 @@ pub struct RoundOutcome {
     pub ai: AiApplication,
 }
 
+/// Compact result for transports that only log the size and blocked reasons.
+/// The full audit rows are still written; they are just not materialized as
+/// `StoredDecision` values or serialized into this response.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RoundOutcomeSummary {
+    pub round: RoundSummary,
+    pub decision_count: usize,
+    pub blocked_top3: Vec<(String, i64)>,
+    pub trades: Vec<TradeRecord>,
+    pub account: AccountView,
+    pub ai: AiApplication,
+}
+
+#[derive(Clone, Copy)]
+enum DecisionReadback {
+    Full,
+    Summary,
+}
+
+struct RoundExecution {
+    round: RoundSummary,
+    decisions: Vec<StoredDecision>,
+    decision_count: usize,
+    blocked_top3: Vec<(String, i64)>,
+    trades: Vec<TradeRecord>,
+    account: AccountView,
+    ai: AiApplication,
+}
+
+impl RoundExecution {
+    fn into_outcome(self) -> RoundOutcome {
+        RoundOutcome {
+            round: self.round,
+            decisions: self.decisions,
+            trades: self.trades,
+            account: self.account,
+            ai: self.ai,
+        }
+    }
+
+    fn into_summary(self) -> RoundOutcomeSummary {
+        RoundOutcomeSummary {
+            round: self.round,
+            decision_count: self.decision_count,
+            blocked_top3: self.blocked_top3,
+            trades: self.trades,
+            account: self.account,
+            ai: self.ai,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EquityPoint {
     pub round_id: String,
@@ -633,6 +685,23 @@ impl IntradayStore {
         self.run_with_policy(request, ResearchEntryPolicy::Baseline, SignalInput::Current)
     }
 
+    /// Execute the same round and write the same full audit, but return only
+    /// the decision count and blocked-reason top three. An idempotent replay
+    /// derives those from the persisted rows, so it works whether the original
+    /// request used the full or summary response mode.
+    pub fn run_round_summary(
+        &mut self,
+        request: &RunRoundRequest,
+    ) -> IntradayResult<RoundOutcomeSummary> {
+        self.run_with_policy_readback(
+            request,
+            ResearchEntryPolicy::Baseline,
+            SignalInput::Current,
+            DecisionReadback::Summary,
+        )
+        .map(RoundExecution::into_summary)
+    }
+
     /// Apply an experimental rule only on a non-durable ledger.
     pub fn run_research_round(
         &mut self,
@@ -686,8 +755,19 @@ impl IntradayStore {
         policy: ResearchEntryPolicy,
         input: SignalInput<'_>,
     ) -> IntradayResult<RoundOutcome> {
+        self.run_with_policy_readback(request, policy, input, DecisionReadback::Full)
+            .map(RoundExecution::into_outcome)
+    }
+
+    fn run_with_policy_readback(
+        &mut self,
+        request: &RunRoundRequest,
+        policy: ResearchEntryPolicy,
+        input: SignalInput<'_>,
+        readback: DecisionReadback,
+    ) -> IntradayResult<RoundExecution> {
         validate_round_request(request)?;
-        if let Some(outcome) = self.stored_round_outcome(&request.round_id)? {
+        if let Some(outcome) = self.stored_round_execution(&request.round_id, readback)? {
             return Ok(mark_idempotent(outcome));
         }
         let retain_full_audit = matches!(&input, SignalInput::Current);
@@ -702,7 +782,9 @@ impl IntradayStore {
         )?;
         // A concurrent POST with the same round_id waits on the writer; after
         // the lock is acquired, recheck rather than relying on a race-free UNIQUE.
-        if let Some(outcome) = stored_round_outcome_tx(&transaction, &request.round_id)? {
+        if let Some(outcome) =
+            stored_round_execution_tx(&transaction, &request.round_id, readback)?
+        {
             transaction.rollback()?;
             return Ok(mark_idempotent(outcome));
         }
@@ -717,15 +799,17 @@ impl IntradayStore {
             policy,
             signal_quotes,
             retain_full_audit,
+            readback,
         )?;
         transaction.commit()?;
         Ok(outcome)
     }
 
-    fn stored_round_outcome(
+    fn stored_round_execution(
         &self,
         round_id: &str,
-    ) -> IntradayResult<Option<RoundOutcome>> {
+        readback: DecisionReadback,
+    ) -> IntradayResult<Option<RoundExecution>> {
         let exists: Option<String> = self
             .conn
             .query_row(
@@ -738,7 +822,7 @@ impl IntradayStore {
             return Ok(None);
         }
         let transaction = self.conn.unchecked_transaction()?;
-        let outcome = stored_round_outcome_tx(&transaction, round_id)?;
+        let outcome = stored_round_execution_tx(&transaction, round_id, readback)?;
         Ok(outcome)
     }
 
@@ -1626,7 +1710,8 @@ fn run_round_tx(
     policy: ResearchEntryPolicy,
     signal_quotes: Option<&[Quote]>,
     retain_full_audit: bool,
-) -> IntradayResult<RoundOutcome> {
+    readback: DecisionReadback,
+) -> IntradayResult<RoundExecution> {
     let started_at = request.fetched_at.as_deref().unwrap_or(&request.quote_time);
     let finished_at = &request.quote_time;
     let created_at = finished_at;
@@ -1896,18 +1981,18 @@ fn run_round_tx(
         ],
     )?;
 
-    let stored_decisions = decorate_decisions(
+    let (stored_decisions, decision_count, blocked_top3) = decisions_for_response(
         transaction,
         &request.round_id,
         Some(&round_quotes),
-        read_decisions_tx(transaction, &request.round_id)?,
+        readback,
     )?;
     let stored_trades = decorate_trades(
         transaction,
         Some(&round_quotes),
         read_trades_tx(transaction, &request.round_id)?,
     )?;
-    Ok(RoundOutcome {
+    Ok(RoundExecution {
         round: RoundSummary {
             round_id: request.round_id.clone(),
             started_at: started_at.to_string(),
@@ -1925,6 +2010,8 @@ fn run_round_tx(
             idempotent: false,
         },
         decisions: stored_decisions,
+        decision_count,
+        blocked_top3,
         trades: stored_trades,
         account: account_view,
         ai: ai_audit,
@@ -2238,11 +2325,17 @@ fn execute_signals(
         } else {
             None
         };
-        if deep_target_bps.is_none()
-            && books[index]
-                .positions
-                .iter()
-                .all(|item| item.symbol != signal.symbol)
+        // The name cap holds whether or not the model named a weight. It used
+        // to be skipped whenever `target_weight_bps` was present, so with one
+        // seat free a single round bought three names on suggestions carrying
+        // weights, and the steady book went from 4 to 7 -- then stayed above
+        // five for twelve rounds, with 102 fills taking that path. A weight says
+        // how much of one name to hold; it does not say how many names the slot
+        // may hold.
+        if books[index]
+            .positions
+            .iter()
+            .all(|item| item.symbol != signal.symbol)
             && books[index].positions.len() >= signal.slot.max_positions()
         {
             match swap_out_candidate(
@@ -2884,10 +2977,11 @@ fn shanghai_quote_day(stamp: &str) -> Option<NaiveDate> {
         .or_else(|| NaiveDate::parse_from_str(stamp, "%Y-%m-%d").ok())
 }
 
-fn stored_round_outcome_tx(
+fn stored_round_execution_tx(
     transaction: &impl ConnLike,
     round_id: &str,
-) -> IntradayResult<Option<RoundOutcome>> {
+    readback: DecisionReadback,
+) -> IntradayResult<Option<RoundExecution>> {
     let Some(mut round) = transaction
         .query_row(
             "SELECT round_id, started_at, finished_at, quote_count, trade_count, ai_ok, \
@@ -2900,12 +2994,8 @@ fn stored_round_outcome_tx(
         return Ok(None);
     };
     round.idempotent = false;
-    let decisions = decorate_decisions(
-        transaction,
-        round_id,
-        None,
-        read_decisions_tx(transaction, round_id)?,
-    )?;
+    let (decisions, decision_count, blocked_top3) =
+        decisions_for_response(transaction, round_id, None, readback)?;
     let trades = decorate_trades(transaction, None, read_trades_tx(transaction, round_id)?)?;
     let ai = read_ai_tx(transaction, round_id)?;
     // Replays are pure reads: no quote, decision, trade or equity row is added.
@@ -2917,16 +3007,18 @@ fn stored_round_outcome_tx(
         |row| row.get(0),
     )?;
     let account_view: AccountView = serde_json::from_str(&account_json)?;
-    Ok(Some(RoundOutcome {
+    Ok(Some(RoundExecution {
         round,
         decisions,
+        decision_count,
+        blocked_top3,
         trades,
         account: account_view,
         ai,
     }))
 }
 
-fn mark_idempotent(mut outcome: RoundOutcome) -> RoundOutcome {
+fn mark_idempotent(mut outcome: RoundExecution) -> RoundExecution {
     outcome.round.idempotent = true;
     outcome
 }
@@ -3055,6 +3147,74 @@ fn read_decisions_tx(
     )?;
     let rows = statement.query_map(params![round_id], map_decision)?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+fn decisions_for_response(
+    conn: &impl ConnLike,
+    round_id: &str,
+    round_names: Option<&BTreeMap<String, Option<String>>>,
+    readback: DecisionReadback,
+) -> IntradayResult<(Vec<StoredDecision>, usize, Vec<(String, i64)>)> {
+    match readback {
+        DecisionReadback::Full => {
+            let decisions = decorate_decisions(
+                conn,
+                round_id,
+                round_names,
+                read_decisions_tx(conn, round_id)?,
+            )?;
+            let count = decisions.len();
+            Ok((decisions, count, Vec::new()))
+        }
+        DecisionReadback::Summary => {
+            let (count, top3) = read_decision_summary_tx(conn, round_id)?;
+            Ok((Vec::new(), count, top3))
+        }
+    }
+}
+
+fn read_decision_summary_tx(
+    conn: &impl ConnLike,
+    round_id: &str,
+) -> IntradayResult<(usize, Vec<(String, i64)>)> {
+    // One scan over the round's index produces every distinct blocked reason.
+    // The first key lets equal counts keep the same stable order as a full
+    // `ORDER BY symbol, slot` read, while no factor payload is decoded.
+    let mut statement = conn.prepare(
+        "SELECT blocked_reason, COUNT(*), \
+         MIN(symbol || char(31) || slot) \
+         FROM decision WHERE round_id=? GROUP BY blocked_reason",
+    )?;
+    let rows = statement.query_map(params![round_id], |row| {
+        Ok((
+            row.get::<_, Option<String>>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, Option<String>>(2)?,
+        ))
+    })?;
+    let mut total = 0i64;
+    let mut blocked: Vec<(String, i64, String)> = Vec::new();
+    for row in rows {
+        let (reason, count, first) = row?;
+        total += count;
+        if let Some(reason) = reason {
+            blocked.push((reason, count, first.unwrap_or_default()));
+        }
+    }
+    blocked.sort_by(|left, right| {
+        right
+            .1
+            .cmp(&left.1)
+            .then_with(|| left.2.cmp(&right.2))
+    });
+    blocked.truncate(3);
+    Ok((
+        usize::try_from(total).unwrap_or(usize::MAX),
+        blocked
+            .into_iter()
+            .map(|(reason, count, _)| (reason, count))
+            .collect(),
+    ))
 }
 
 fn read_trades_tx(

@@ -164,7 +164,7 @@ pub fn apply_patch(current: &mut SystemSettings, patch: SettingsPatch, now: &str
         };
     }
     if let Some(v) = patch.ai_timeout_secs {
-        current.ai_timeout_secs = v.clamp(5, 120);
+        current.ai_timeout_secs = v.clamp(5, 150);
     }
     if let Some(v) = patch.live_interval_secs {
         current.live_interval_secs = v.clamp(30, 1800);
@@ -279,7 +279,31 @@ pub struct LiveAdviceOutcome {
     pub prompt_tokens: Option<i64>,
     pub cached_prompt_tokens: Option<i64>,
     pub total_tokens: Option<i64>,
+    pub completion_tokens: Option<i64>,
+    pub reasoning_tokens: Option<i64>,
     pub attempts: u32,
+}
+
+impl LiveAdviceOutcome {
+    pub fn usage_json(&self) -> Value {
+        json!({
+            "prompt_tokens": self.prompt_tokens,
+            "cached_prompt_tokens": self.cached_prompt_tokens,
+            "total_tokens": self.total_tokens,
+            "completion_tokens": self.completion_tokens,
+            "reasoning_tokens": self.reasoning_tokens,
+            "attempts": self.attempts,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LiveAdviceTokenUsage {
+    prompt: Option<i64>,
+    cached: Option<i64>,
+    total: Option<i64>,
+    completion: Option<i64>,
+    reasoning: Option<i64>,
 }
 
 pub fn call_ai_live_advice(
@@ -329,25 +353,71 @@ pub fn call_ai_live_advice(
     // A reasoning model spends the whole budget on hidden reasoning before it
     // emits any content: at 900 tokens every live call came back empty, so the
     // scheduler paid for a second, non-reasoning call each round. Ask for the
-    // JSON directly first; only a provider that rejects the switch falls back
-    // to reasoning with a budget large enough to finish.
+    // JSON directly first; only a provider that rejects the switch or returns
+    // unusable content falls back to reasoning with a larger budget.
+    //
+    // A transport stall is *not* one of those cases. The provider is still
+    // working on the first request when the socket times out, so Retrying
+    // there queues a second 21k-token call behind it and the round pays the
+    // timeout twice while the account is already saturated (measured on the
+    // live gateway: one request answered after 27s).
     let attempts = live_advice_attempts(settings, &body);
     let mut errors = Vec::new();
-    for (attempt, (request_body, timeout_secs)) in attempts.into_iter().enumerate() {
+    let started = Instant::now();
+    for (attempt, (request_body, configured_timeout)) in attempts.into_iter().enumerate() {
+        let timeout_secs = if attempt == 0 {
+            configured_timeout
+        } else {
+            let Some(timeout) =
+                live_advice_retry_timeout(configured_timeout, started.elapsed())
+            else {
+                errors.push("ai_retry_budget_exhausted".into());
+                break;
+            };
+            timeout
+        };
         match live_advice_once(&endpoint, settings, &request_body, timeout_secs) {
             Ok((advice, usage)) => {
                 return Ok(LiveAdviceOutcome {
                     advice: stamp_live_advice(advice, settings, &mode),
-                    prompt_tokens: usage.0,
-                    cached_prompt_tokens: usage.1,
-                    total_tokens: usage.2,
+                    prompt_tokens: usage.prompt,
+                    cached_prompt_tokens: usage.cached,
+                    total_tokens: usage.total,
+                    completion_tokens: usage.completion,
+                    reasoning_tokens: usage.reasoning,
                     attempts: attempt as u32 + 1,
                 });
             }
-            Err(error) => errors.push(error),
+            Err(error) => {
+                let retry = advice_attempt_retryable(&error);
+                errors.push(error);
+                if !retry {
+                    break;
+                }
+            }
         }
     }
     Err(errors.join("; "))
+}
+
+const LIVE_ADVICE_TOTAL_BUDGET_SECS: u64 = 150;
+const LIVE_ADVICE_MIN_RETRY_SECS: u64 = 20;
+
+/// Give the fallback only the part of the two-attempt budget that is left.
+///
+/// The scheduler allows 150 seconds for the whole call. Two independent
+/// 145-second attempts could therefore outlive the caller: the scheduler gives
+/// up, but the kernel keeps the second provider request running and it competes
+/// with the next round. Keeping the sequence below 120 seconds leaves room for
+/// the response and posting work. A first attempt that already consumed the
+/// budget is not followed by a request that cannot finish.
+fn live_advice_retry_timeout(configured_timeout: u64, elapsed: Duration) -> Option<u64> {
+    let elapsed_secs = elapsed.as_secs();
+    let remaining = LIVE_ADVICE_TOTAL_BUDGET_SECS.saturating_sub(elapsed_secs);
+    if remaining < LIVE_ADVICE_MIN_RETRY_SECS {
+        return None;
+    }
+    Some(configured_timeout.clamp(5, 150).min(remaining))
 }
 
 fn live_advice_endpoint(settings: &SystemSettings) -> Result<String, String> {
@@ -372,7 +442,7 @@ fn live_advice_once(
     settings: &SystemSettings,
     body: &Value,
     timeout_secs: u64,
-) -> Result<(Value, (Option<i64>, Option<i64>, Option<i64>)), String> {
+) -> Result<(Value, LiveAdviceTokenUsage), String> {
     let agent = http::agent(Duration::from_secs(timeout_secs), false);
     live_advice_with(endpoint, settings, body, &agent)
 }
@@ -383,7 +453,7 @@ fn live_advice_with(
     settings: &SystemSettings,
     body: &Value,
     agent: &ureq::Agent,
-) -> Result<(Value, (Option<i64>, Option<i64>, Option<i64>)), String> {
+) -> Result<(Value, LiveAdviceTokenUsage), String> {
     let mut res = agent
         .post(endpoint)
         .header("Authorization", &format!("Bearer {}", settings.ai_api_key.trim()))
@@ -411,7 +481,10 @@ fn live_advice_with(
     }
     let advice = serde_json::from_str(cleaned)
         .map_err(|e| format!("ai_advice_parse_error: {e}"))?;
-    // Providers differ in where they report cache hits; accept either spelling.
+    Ok((advice, live_advice_usage(&parsed)))
+}
+
+fn live_advice_usage(parsed: &Value) -> LiveAdviceTokenUsage {
     let usage = &parsed["usage"];
     let num = |value: &Value| value.as_i64().or_else(|| value.as_f64().map(|v| v as i64));
     let prompt = num(&usage["prompt_tokens"]).or_else(|| num(&usage["input_tokens"]));
@@ -419,13 +492,50 @@ fn live_advice_with(
         .or_else(|| num(&usage["prompt_tokens_details"]["cached_tokens"]))
         .or_else(|| num(&usage["cached_prompt_tokens"]));
     let total = num(&usage["total_tokens"]);
-    Ok((advice, (prompt, cached, total)))
+    let token_count = |value: &Value| value.as_i64().filter(|tokens| *tokens >= 0);
+    let completion = match usage.get("completion_tokens") {
+        None | Some(Value::Null) => token_count(&usage["prompt_tokens"])
+            .or_else(|| token_count(&usage["input_tokens"]))
+            .zip(token_count(&usage["total_tokens"]))
+            .map(|(prompt, total)| (total - prompt).max(0)),
+        Some(value) => token_count(value),
+    };
+    let reasoning = token_count(&usage["completion_tokens_details"]["reasoning_tokens"])
+        .or_else(|| token_count(&usage["reasoning_tokens"]));
+    LiveAdviceTokenUsage {
+        prompt,
+        cached,
+        total,
+        completion,
+        reasoning,
+    }
 }
 
-fn live_advice_attempts(settings: &SystemSettings, body: &Value) -> Vec<(Value, u64)> {
+/// Whether a failed advice attempt is worth repeating with the reasoning
+/// fallback.
+///
+/// The fallback exists for a provider that rejects the reasoning-off switch
+/// (an HTTP status error) or answers with unusable content. A transport
+/// timeout is neither: the provider is still working on the first request, so
+/// the retry only queues a second 21k-token call behind it and the round pays
+/// the timeout twice.
+fn advice_attempt_retryable(error: &str) -> bool {
+    error.starts_with("ai_empty_content")
+        || error.starts_with("ai_advice_parse_error")
+        || error.contains("http status:")
+}
+
+fn live_advice_attempts(settings: &SystemSettings, body: &Value) -> Vec<(Value, u64)> {    // The gateway honours `thinking: disabled` on some upstream accounts and
+    // ignores it on others: measured on the live model with a 21k-token
+    // digest, the same request either answered in 13s with no reasoning, or
+    // spent 8 000–9 300 tokens on hidden reasoning and 45–60s of wall clock
+    // before emitting the JSON (reasoning + content ≈ 11k tokens). Caps of
+    // 1 200 / 8 000 therefore truncated it to an empty `content` and every
+    // such round lost its advice. The cap is a ceiling, not a cost, so it is
+    // raised far above the observed maximum instead of chasing it.
     vec![
-        (live_advice_request(body, settings, 1_200, true), settings.ai_timeout_secs.clamp(5, 120)),
-        (live_advice_request(body, settings, 8_000, false), settings.ai_timeout_secs.clamp(5, 120)),
+        (live_advice_request(body, settings, 32_000, true), settings.ai_timeout_secs.clamp(5, 150)),
+        (live_advice_request(body, settings, 32_000, false), settings.ai_timeout_secs.clamp(5, 150)),
     ]
 }
 
@@ -660,9 +770,9 @@ mod tests {
         let attempts = live_advice_attempts(&s, &body);
         assert_eq!(attempts.len(), 2);
         assert_eq!(attempts[0].0["thinking"], json!({"type": "disabled"}));
-        assert_eq!(attempts[0].0["max_tokens"], json!(1_200));
+        assert_eq!(attempts[0].0["max_tokens"], json!(32_000));
         assert!(attempts[1].0.get("thinking").is_none());
-        assert_eq!(attempts[1].0["max_tokens"], json!(8_000));
+        assert_eq!(attempts[1].0["max_tokens"], json!(32_000));
         assert_eq!(attempts[0].0["model"], json!("deepseek-v4.1-flash"));
     }
 
@@ -686,5 +796,147 @@ mod tests {
                    "https://llm.example/v1/chat/completions");
         let off = SystemSettings { ai_enabled: false, ..configured };
         assert_eq!(live_advice_endpoint(&off).unwrap_err(), "ai_not_configured");
+    }
+
+    #[test]
+    fn a_transport_stall_is_not_retried_with_a_second_large_prompt() {
+        // The provider is still working on the first request when the socket
+        // times out; a retry only queues behind it.
+        assert!(!advice_attempt_retryable("ai_http_error: timeout: global"));
+        assert!(!advice_attempt_retryable("ai_http_error: io: Connection reset"));
+        // These are the cases the reasoning fallback exists for.
+        assert!(advice_attempt_retryable("ai_http_error: http status: 400"));
+        assert!(advice_attempt_retryable("ai_empty_content"));
+        assert!(advice_attempt_retryable("ai_advice_parse_error: expected value"));
+    }
+
+    #[test]
+    fn the_second_advice_attempt_is_bounded_by_the_total_budget() {
+        assert_eq!(live_advice_retry_timeout(110, Duration::from_secs(10)), Some(110));
+        assert_eq!(live_advice_retry_timeout(110, Duration::from_secs(60)), Some(90));
+        assert_eq!(live_advice_retry_timeout(110, Duration::from_secs(130)), Some(20));
+        assert_eq!(live_advice_retry_timeout(110, Duration::from_secs(131)), None);
+        // The clamp now allows the first attempt the whole 150s budget.
+        assert_eq!(live_advice_retry_timeout(300, Duration::from_secs(100)), Some(50));
+        assert_eq!(live_advice_retry_timeout(300, Duration::from_secs(10)), Some(140));
+    }
+
+    fn token_usage(usage: Value) -> LiveAdviceTokenUsage {
+        live_advice_usage(&json!({"usage": usage}))
+    }
+
+    #[test]
+    fn reasoning_tokens_are_read_from_completion_details() {
+        let usage = token_usage(json!({
+            "prompt_tokens": 1_200,
+            "completion_tokens": 900,
+            "total_tokens": 2_100,
+            "completion_tokens_details": {"reasoning_tokens": 640},
+            "reasoning_tokens": 9_999
+        }));
+        assert_eq!(usage.reasoning, Some(640));
+    }
+
+    #[test]
+    fn reasoning_tokens_fall_back_to_the_top_level_key() {
+        let usage = token_usage(json!({
+            "completion_tokens_details": {"reasoning_tokens": "not-a-number"},
+            "reasoning_tokens": 320
+        }));
+        assert_eq!(usage.reasoning, Some(320));
+    }
+
+    #[test]
+    fn completion_tokens_use_the_provider_value_when_present() {
+        let usage = token_usage(json!({
+            "prompt_tokens": 1_200,
+            "completion_tokens": 73,
+            "total_tokens": 1_273
+        }));
+        assert_eq!(usage.completion, Some(73));
+    }
+
+    #[test]
+    fn completion_tokens_are_derived_when_the_provider_omits_them() {
+        let usage = token_usage(json!({
+            "prompt_tokens": 1_200,
+            "total_tokens": 1_273
+        }));
+        assert_eq!(usage.completion, Some(73));
+
+        let capped = token_usage(json!({
+            "prompt_tokens": 1_200,
+            "total_tokens": 1_000
+        }));
+        assert_eq!(capped.completion, Some(0));
+    }
+
+    #[test]
+    fn missing_or_malformed_token_values_stay_none() {
+        let usage = token_usage(Value::Null);
+        assert_eq!(usage, LiveAdviceTokenUsage::default());
+
+        for bad in [
+            json!(true),
+            json!("73"),
+            json!(-1),
+            json!(1.5),
+            json!([]),
+            json!({}),
+        ] {
+            let completion = token_usage(json!({"completion_tokens": bad.clone()}));
+            assert_eq!(completion.completion, None, "completion={bad}");
+
+            let nested = token_usage(json!({
+                "completion_tokens_details": {"reasoning_tokens": bad.clone()}
+            }));
+            assert_eq!(nested.reasoning, None, "nested reasoning={bad}");
+
+            let top_level = token_usage(json!({"reasoning_tokens": bad.clone()}));
+            assert_eq!(top_level.reasoning, None, "top-level reasoning={bad}");
+        }
+
+        let invalid_with_derivable_totals = token_usage(json!({
+            "prompt_tokens": 1_200,
+            "completion_tokens": "73",
+            "total_tokens": 1_273
+        }));
+        assert_eq!(invalid_with_derivable_totals.completion, None);
+    }
+
+    #[test]
+    fn api_usage_json_carries_completion_and_reasoning_keys() {
+        let outcome = LiveAdviceOutcome {
+            advice: json!({}),
+            prompt_tokens: Some(1_200),
+            cached_prompt_tokens: None,
+            total_tokens: Some(1_273),
+            completion_tokens: Some(73),
+            reasoning_tokens: Some(40),
+            attempts: 2,
+        };
+        let usage = outcome.usage_json();
+        assert_eq!(usage["prompt_tokens"], json!(1_200));
+        assert_eq!(usage["cached_prompt_tokens"], Value::Null);
+        assert_eq!(usage["total_tokens"], json!(1_273));
+        assert_eq!(usage["completion_tokens"], json!(73));
+        assert_eq!(usage["reasoning_tokens"], json!(40));
+        assert_eq!(usage["attempts"], json!(2));
+
+        let unavailable = LiveAdviceOutcome::default().usage_json();
+        assert!(
+            unavailable
+                .as_object()
+                .unwrap()
+                .contains_key("completion_tokens")
+        );
+        assert!(
+            unavailable
+                .as_object()
+                .unwrap()
+                .contains_key("reasoning_tokens")
+        );
+        assert_eq!(unavailable["completion_tokens"], Value::Null);
+        assert_eq!(unavailable["reasoning_tokens"], Value::Null);
     }
 }

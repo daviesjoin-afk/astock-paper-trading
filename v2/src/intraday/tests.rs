@@ -432,6 +432,82 @@ fn replaying_a_round_id_returns_the_same_fills_without_new_writes() {
 }
 
 #[test]
+fn summary_round_returns_counts_without_decisions_and_replays_from_persisted_rows() {
+    let mut up = quote("600000.SH", 1_100, 1_000);
+    up.open_cents = Some(1_100);
+    up.high_cents = Some(1_100);
+    up.low_cents = Some(1_100);
+    up.volume = Some(100);
+    up.avg_volume = Some(100);
+    let round = request(
+        "r-summary",
+        "2026-11-20T09:31:00+08:00",
+        vec![up],
+    );
+
+    let mut summary_store = store();
+    let mut full_store = store();
+    let summary = summary_store.run_round_summary(&round).unwrap();
+    let full = full_store.run_round(&round).unwrap();
+
+    assert_eq!(summary.decision_count, full.decisions.len());
+    assert!(summary_store
+        .decisions("r-summary")
+        .unwrap()
+        .iter()
+        .all(|decision| decision.blocked_reason.as_deref() == Some("limit_up_sealed")));
+    assert_eq!(
+        summary.blocked_top3,
+        vec![("limit_up_sealed".to_string(), summary.decision_count as i64)]
+    );
+    assert_eq!(summary.round, full.round);
+    assert_eq!(summary.trades, full.trades);
+    assert_eq!(summary.account, full.account);
+    assert_eq!(summary.ai, full.ai);
+
+    let persisted: i64 = summary_store
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM decision WHERE round_id=?",
+            rusqlite::params!["r-summary"],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(persisted as usize, summary.decision_count);
+
+    let summary_json = serde_json::to_value(&summary).unwrap();
+    assert!(summary_json.get("decisions").is_none());
+    assert_eq!(summary_json["decision_count"], summary.decision_count);
+    assert_eq!(
+        summary_json["blocked_top3"],
+        json!([["limit_up_sealed", summary.decision_count]])
+    );
+
+    let repeat = summary_store.run_round_summary(&round).unwrap();
+    assert!(repeat.round.idempotent);
+    assert_eq!(repeat.decision_count, summary.decision_count);
+    assert_eq!(repeat.blocked_top3, summary.blocked_top3);
+    assert_eq!(repeat.trades, summary.trades);
+    assert_eq!(repeat.account, summary.account);
+    assert_eq!(summary_store.rounds().unwrap().len(), 1);
+    assert_eq!(summary_store.equity_curve().unwrap().len(), 1);
+
+    let summary_from_full = full_store.run_round_summary(&round).unwrap();
+    assert!(summary_from_full.round.idempotent);
+    assert_eq!(summary_from_full.decision_count, full.decisions.len());
+    assert_eq!(summary_from_full.blocked_top3, summary.blocked_top3);
+    assert!(full_store.rounds().unwrap().len() == 1);
+    assert!(full_store.equity_curve().unwrap().len() == 1);
+
+    let legacy_replay = summary_store.run_round(&round).unwrap();
+    assert!(legacy_replay.round.idempotent);
+    assert_eq!(legacy_replay.decisions, full.decisions);
+    let legacy_json = serde_json::to_value(&legacy_replay).unwrap();
+    assert_eq!(legacy_json["decisions"].as_array().unwrap().len(), summary.decision_count);
+    assert!(legacy_json.get("decision_count").is_none());
+}
+
+#[test]
 fn clamped_ai_advice_changes_the_fill_but_never_escapes_rust_bounds() {
     let mut neutral_store = store();
     let mut ai_store = store();
@@ -2303,4 +2379,89 @@ fn an_upper_wick_is_measured_from_the_body_top() {
     let factors = factor_breakdown(&quote);
     assert_eq!(factors.kbar_upper_wick_bps, Some(600));
     assert_eq!(factors.kbar_lower_wick_bps, Some(0));
+}
+
+#[test]
+fn a_named_weight_does_not_lift_the_slot_position_cap() {
+    // Regression, reproduced from the live ledger. On 2026-11-23 13:03 the
+    // steady slot already held five names when the model suggested two buys
+    // carrying target weights; both filled, and the book stayed above five for
+    // twelve rounds. The same two names in the same round were stopped by
+    // `max_positions` in the aggressive slot, whose suggestions carried no
+    // weight -- the cap was skipped exactly when a weight was present.
+    let mut db = store();
+    let held = ["600001.SH", "600002.SH", "600003.SH", "600004.SH", "600005.SH"];
+    for symbol in held {
+        buy(&mut db, &format!("r-{symbol}"), "2026-11-20", symbol);
+    }
+    // A new session, so every holding is sellable and the book is honestly
+    // full rather than merely un-rotatable.
+    let quotes = held.iter().map(|symbol| strong_quote(symbol)).collect();
+    db.run_round(&request("r-roll", "2026-11-23T09:30:00+08:00", quotes)).unwrap();
+    let steady = |db: &IntradayStore| {
+        db.account_view().unwrap().positions.iter()
+            .filter(|position| position.slot == Slot::Steady).count()
+    };
+    assert_eq!(steady(&db), 5, "the slot is full before the weighted buys");
+
+    let newcomers = ["600010.SH", "600011.SH"];
+    let mut round = request("r-weight", "2026-11-23T09:31:00+08:00",
+                            held.iter().chain(newcomers.iter())
+                                .map(|symbol| strong_quote(symbol)).collect());
+    // `mode: "deep"` is what makes the kernel read a weight at all; the live
+    // answer that breached the cap was in deep mode.
+    round.advice = Some(Advice {
+        confidence: Some(72),
+        mode: Some("deep".into()),
+        suggestions: newcomers.iter().map(|symbol| AdviceSuggestion {
+            symbol: (*symbol).into(), side: "buy".into(),
+            score_delta: Some(20), weight_bps: None, target_weight_bps: Some(1_000),
+            reason: None, slot: Some("steady".into()),
+        }).collect(),
+        ..Advice::default()
+    });
+    let outcome = db.run_round(&round).unwrap();
+    let opened: Vec<_> = outcome.trades.iter()
+        .filter(|trade| trade.side == "buy" && newcomers.contains(&trade.symbol.as_str()))
+        .collect();
+    // Full slot, and neither newcomer scores far enough above a holding to
+    // rotate one out: nothing may open, weight or no weight.
+    assert!(opened.is_empty(),
+            "a full slot must not open a name because a weight was named, opened {opened:?}");
+    assert_eq!(steady(&db), 5);
+}
+
+#[test]
+fn a_named_weight_is_bounded_by_the_slot_single_name_ceiling() {
+    // The weight sizes the position, but never past the slot's own per-name
+    // ceiling. Measured before the cap existed: a 5% target spent 30%.
+    let mut db = store();
+    let mut round = request("r-weight-cap", "2026-11-20T09:31:00+08:00",
+                            vec![strong_quote("600000.SH")]);
+    round.advice = Some(Advice {
+        confidence: Some(72),
+        mode: Some("deep".into()),
+        suggestions: vec![AdviceSuggestion {
+            symbol: "600000.SH".into(), side: "buy".into(),
+            score_delta: Some(20), weight_bps: None, target_weight_bps: Some(10_000),
+            reason: None, slot: Some("steady".into()),
+        }],
+        ..Advice::default()
+    });
+    let outcome = db.run_round(&round).unwrap();
+    let fill = outcome.trades.iter()
+        .find(|trade| trade.symbol == "600000.SH" && trade.side == "buy"
+            && trade.slot == Slot::Steady)
+        .expect("the named buy fills");
+    let spent = fill.quantity * fill.price_cents;
+    // risk_bps is (single-name ceiling, cash floor): the ceiling is 15% of
+    // slot equity, i.e. 750,000 on a 5,000,000 slot.
+    let (single_bps, _cash_floor_bps) = Slot::Steady.risk_bps();
+    let slot_equity = CASH / 2;
+    let ceiling = slot_equity * single_bps / 10_000;
+    assert_eq!((single_bps, ceiling), (1_500, 750_000));
+    assert!(spent <= ceiling, "spent {spent} past the {single_bps} bps ceiling {ceiling}");
+    // A 100% target that reached only the ceiling proves the ceiling bound it.
+    assert!(spent > ceiling * 8 / 10,
+            "a 100% target should fill up to the ceiling, spent {spent}");
 }

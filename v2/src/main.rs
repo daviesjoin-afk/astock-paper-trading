@@ -12,7 +12,7 @@ use astock_v2::intraday::{
     CreateAccountRequest as LiveCreateAccountRequest, IntradayError, IntradayStore,
     RunRoundRequest,
 };
-use astock_v2::intraday::store::EvolveRequest;
+use astock_v2::intraday::store::{EvolveRequest, RoundOutcome, RoundOutcomeSummary};
 use astock_v2::research_engine::{self, evaluate_candidates};
 use astock_v2::settings::{
     self, apply_patch, call_ai_live_advice, load_settings, redacted_view, save_settings,
@@ -518,12 +518,7 @@ async fn ai_advice_from_settings(
             "ok": true,
             "mode": depth,
             "advice": outcome.advice,
-            "usage": {
-                "prompt_tokens": outcome.prompt_tokens,
-                "cached_prompt_tokens": outcome.cached_prompt_tokens,
-                "total_tokens": outcome.total_tokens,
-                "attempts": outcome.attempts,
-            },
+            "usage": outcome.usage_json(),
         })),
         Err(err) => response(json!({ "ok": false, "mode": depth, "error": err, "advice": null })),
     }
@@ -1292,13 +1287,24 @@ async fn live_reconcile(State(state): State<LiveAppState>) -> LiveApiResult {
     }))
 }
 
-async fn live_round(
-    State(state): State<LiveAppState>,
-    Json(request): Json<RunRoundRequest>,
-) -> LiveApiResult {
-    let mut db = state.writer.lock().await;
-    let outcome = db.run_round(&request).map_err(live_api_error)?;
-    live_response(json!({
+#[derive(Default, Deserialize)]
+struct LiveRoundQuery {
+    /// Compact response: no decision rows, only their count and blocked top 3.
+    #[serde(default)]
+    summary: Option<bool>,
+    /// Explicit companion switch for clients that prefer include-style flags.
+    #[serde(default)]
+    include_decisions: Option<bool>,
+}
+
+impl LiveRoundQuery {
+    fn wants_summary(&self) -> bool {
+        self.summary.unwrap_or(false) || self.include_decisions == Some(false)
+    }
+}
+
+fn live_round_full_body(outcome: RoundOutcome) -> Value {
+    json!({
         "round": outcome.round,
         "decisions": outcome.decisions,
         "trades": outcome.trades,
@@ -1311,7 +1317,39 @@ async fn live_round(
             "error": outcome.round.ai_error,
             "application": outcome.ai,
         },
-    }))
+    })
+}
+
+fn live_round_summary_body(outcome: RoundOutcomeSummary) -> Value {
+    json!({
+        "round": outcome.round,
+        "decision_count": outcome.decision_count,
+        "blocked_top3": outcome.blocked_top3,
+        "trades": outcome.trades,
+        "equity": {
+            "equity_cents": outcome.round.equity_cents,
+            "account": outcome.account,
+        },
+        "ai": {
+            "ok": outcome.round.ai_ok,
+            "error": outcome.round.ai_error,
+            "application": outcome.ai,
+        },
+    })
+}
+
+async fn live_round(
+    State(state): State<LiveAppState>,
+    Query(query): Query<LiveRoundQuery>,
+    Json(request): Json<RunRoundRequest>,
+) -> LiveApiResult {
+    let mut db = state.writer.lock().await;
+    if query.wants_summary() {
+        let outcome = db.run_round_summary(&request).map_err(live_api_error)?;
+        return live_response(live_round_summary_body(outcome));
+    }
+    let outcome = db.run_round(&request).map_err(live_api_error)?;
+    live_response(live_round_full_body(outcome))
 }
 
 #[derive(Deserialize)]
@@ -1620,5 +1658,68 @@ mod tests {
         let reader_guard = state.reader.try_lock().expect("read state must be independent");
         drop(reader_guard);
         drop(writer_guard);
+    }
+
+    #[test]
+    fn live_round_query_defaults_to_full_and_accepts_both_summary_switches() {
+        assert!(!LiveRoundQuery::default().wants_summary());
+        assert!(LiveRoundQuery {
+            summary: Some(true),
+            include_decisions: None,
+        }.wants_summary());
+        assert!(LiveRoundQuery {
+            summary: None,
+            include_decisions: Some(false),
+        }.wants_summary());
+        assert!(!LiveRoundQuery {
+            summary: Some(false),
+            include_decisions: Some(true),
+        }.wants_summary());
+    }
+
+    #[test]
+    fn summary_round_body_omits_decision_rows_while_legacy_body_keeps_them() {
+        let mut db = IntradayStore::open(":memory:").unwrap();
+        db.create_account(&LiveCreateAccountRequest {
+            initial_cash_cents: 10_000_000,
+            created_at: Some("2026-11-20T09:30:00+08:00".into()),
+        })
+        .unwrap();
+        let request = RunRoundRequest {
+            round_id: "r-http-summary".into(),
+            quote_time: "2026-11-20T09:31:00+08:00".into(),
+            fetched_at: Some("2026-11-20T09:31:00+08:00+fetch".into()),
+            quotes: vec![astock_v2::intraday::Quote {
+                symbol: "600000.SH".into(),
+                name: None,
+                price_cents: 1_100,
+                prev_close_cents: 1_000,
+                open_cents: Some(1_100),
+                high_cents: Some(1_100),
+                low_cents: Some(1_100),
+                limit_up_cents: Some(1_100),
+                limit_down_cents: Some(900),
+                volume: Some(100),
+                amount_cents: Some(110_000),
+                avg_volume: Some(100),
+                volume_recovery_bps: None,
+                trailing_closes: Vec::new(),
+                tradable: Some(true),
+            }],
+            advice: None,
+            note: None,
+        };
+
+        let summary = live_round_summary_body(db.run_round_summary(&request).unwrap());
+        let count = summary["decision_count"].as_u64().unwrap() as usize;
+        assert!(summary.get("decisions").is_none());
+        assert_eq!(
+            summary["blocked_top3"],
+            json!([["limit_up_sealed", count]])
+        );
+
+        let legacy = live_round_full_body(db.run_round(&request).unwrap());
+        assert_eq!(legacy["decisions"].as_array().unwrap().len(), count);
+        assert!(legacy.get("decision_count").is_none());
     }
 }
