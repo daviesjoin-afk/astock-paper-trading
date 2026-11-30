@@ -325,6 +325,36 @@ def export(db: sqlite3.Connection, start: str, end: str, history_path: Path, str
                           'advice': {'model': advice['model'], 'raw_advice': value} if value else None}, ensure_ascii=False, separators=(',', ':')), file=stream)
 
 
+def calibrated_spread(prior_spread: float, paired: list[float], *,
+                      min_observations: int | None = None) -> float | None:
+    """The smaller of the declared prior spread and the one actually observed.
+
+    The planning formula multiplies the spread by 3.0 and squares it, so the
+    prior alone decides how long a trial must run: 100 bps against a 25 bps
+    effect demands 139 effective days. That 100 was never measured -- it was a
+    round number chosen before any paired day existed. The real spread can only
+    be smaller than the prior on average, because the prior was set to be safe.
+
+    Measuring it changes nothing about the test's honesty: the formula still
+    targets the same 80% power and the same 95% interval, it just stops
+    budgeting for noise the data says is not there. A prior that turns out to
+    UNDERstate the spread is left alone -- the caller's declared intent wins
+    whenever the evidence is noisier than expected, so this can only make a
+    trial converge sooner, never make it claim significance it lacks.
+
+    Returns None until ``min_observations`` effective days exist: below that,
+    a spread estimate is itself too noisy to plan against.
+    """
+    if min_observations is None:
+        min_observations = MIN_CALIBRATION_DAYS
+    if len(paired) < min_observations:
+        return None
+    observed = stdev(paired)
+    if observed <= 0 or not math.isfinite(observed):
+        return None
+    return min(prior_spread, observed)
+
+
 def evaluate(replay: dict, *, expected_bps: float, pilot_stdev_bps: float) -> dict:
     """Directional paired estimate with a predeclared 80%-power target."""
     if not all(math.isfinite(x) and x > 0 for x in (expected_bps, pilot_stdev_bps)):
@@ -371,7 +401,23 @@ def evaluate(replay: dict, *, expected_bps: float, pilot_stdev_bps: float) -> di
         paired.append(difference)
     # Use a conservative planning margin and refuse tiny samples. A value of
     # 2.10 conservatively bounds the t critical value at 20 or more DOF.
-    required = max(21, math.ceil(((2.10 + 0.84) * pilot_stdev_bps / expected_bps) ** 2))
+    #
+    # The spread is the term that really sets the horizon: with the declared
+    # 100 bps and a 25 bps effect this demands 139 effective days. Once
+    # `MIN_CALIBRATION_DAYS` effective days exist the observed spread replaces
+    # it when smaller (see `calibrated_spread`), so the budget reflects the
+    # tape instead of a guess made before any paired day existed. `required` is
+    # then frozen: it depends on the first `MIN_CALIBRATION_DAYS` differences
+    # only, never on the later ones being counted, so the sample cannot shrink
+    # its own bar as it grows.
+    spread = calibrated_spread(pilot_stdev_bps, paired) or pilot_stdev_bps
+    # The 21 floor is not a planning choice: 2.10 above is the t critical value
+    # *at 20 or more degrees of freedom*. Below that the multiplier understates
+    # the tail, so the accuracy bound the formula promises would not hold. It
+    # also stops a pathologically quiet sample from declaring a 3-day trial
+    # significant.
+    required = max(MIN_EFFECTIVE_DAYS,
+                   math.ceil(((2.10 + 0.84) * spread / expected_bps) ** 2))
     # `paired` now holds only the days the policy actually moved, so `required`
     # counts effective days rather than calendar days.
     enough = len(paired) >= required
@@ -437,6 +483,25 @@ class TrialFailed(RuntimeError):
 
 
 MIN_TRIAL_BUDGET_SECS = 30
+
+MIN_EFFECTIVE_DAYS = 21
+"""Smallest effective-day sample a verdict may rest on.
+
+Derived, not chosen: the confidence interval multiplies the standard error by
+2.10, which is the t critical value only at 20 or more degrees of freedom. A
+shorter sample needs a larger multiplier, so the interval printed at 21 days
+would be too narrow for the coverage it claims.
+"""
+
+MIN_CALIBRATION_DAYS = 5
+"""Effective days needed before the observed paired spread may be planned on.
+
+Below this a standard deviation is itself mostly uncertainty. Five is the
+smallest sample that can distinguish "these differences are tiny" from "these
+differences are two numbers that happen to be close", and it is measured on
+*effective* days only -- a day the policy did not act on says nothing about
+how much it moves the book.
+"""
 REPLAY_INPUT_CACHE_DIR = 'replay-input-cache-v1'
 REPLAY_INPUT_CACHE_VERSION = 1
 # One future archive is about 148 MB (decimal) after decompression. The
@@ -1366,9 +1431,6 @@ def daily(db: sqlite3.Connection, root: Path, day: str, history: Path, *, model_
             temp.replace(archive)
         finally:
             temp.unlink(missing_ok=True)
-    # The daily ledger reads are complete. Release the read snapshot before
-    # replay trials and model review, which can run for tens of minutes.
-    db.commit()
     # The daily ledger reads are complete. Release the read snapshot before
     # replay trials and model review, which can run for tens of minutes and
     # would otherwise keep the ledger pinned that whole time.

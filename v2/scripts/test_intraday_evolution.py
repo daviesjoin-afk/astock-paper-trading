@@ -291,6 +291,70 @@ class CloseReviewTests(unittest.TestCase):
         self.assertNotIn('incomplete_forward_sessions', result['reasons'])
         self.assertEqual(result['status'], 'requires_independent_audit')
 
+    def test_the_declared_spread_sets_the_horizon_until_the_tape_replaces_it(self):
+        """The 139-day horizon came from a spread nobody measured.
+
+        100 bps of paired spread against a 25 bps effect demands
+        ((2.10+0.84)*100/25)^2 = 139 effective days. Those two numbers are CLI
+        defaults, not measurements, and the trials on the live host all ran
+        with them untouched. Below `MIN_CALIBRATION_DAYS` the prior must still
+        govern, because a spread estimated from a handful of days is itself
+        mostly noise.
+        """
+        start = date(2026, 1, 1)
+        days = [{'day': (start + timedelta(days=i)).isoformat(),
+                 'return_bps': [10, 10 + delta], 'covered_buckets': 80}
+                for i, delta in enumerate([5, -4, 6, -5], start=1)]
+        replay = {'formed_on': start.isoformat(),
+                  'policy': {'kind': 'weak_entry_buffer', 'points': 5},
+                  'fill_timing': 'next_executable_snapshot', 'days': days}
+        verdict = evolution.evaluate(replay, expected_bps=25, pilot_stdev_bps=100)
+        self.assertEqual(verdict['forward_days'], 4)
+        self.assertEqual(verdict['required_days'], 139,
+                         'four days is not enough to plan against')
+        self.assertIn('insufficient_forward_days', verdict['reasons'])
+
+    def test_an_observed_tighter_spread_shortens_the_horizon(self):
+        """Once five effective days exist, a quieter tape means fewer days.
+
+        This is the whole point: the formula still targets 80% power and a 95%
+        interval, but it stops budgeting for ±100 bps of noise when the paired
+        differences are moving by ±5.
+        """
+        start = date(2026, 1, 1)
+        deltas = [5.2, -4.8, 6.1, -5.5, 4.9]
+        days = [{'day': (start + timedelta(days=i)).isoformat(),
+                 'return_bps': [10, 10 + delta], 'covered_buckets': 80}
+                for i, delta in enumerate(deltas, start=1)]
+        replay = {'formed_on': start.isoformat(),
+                  'policy': {'kind': 'weak_entry_buffer', 'points': 5},
+                  'fill_timing': 'next_executable_snapshot', 'days': days}
+        verdict = evolution.evaluate(replay, expected_bps=25, pilot_stdev_bps=100)
+        self.assertEqual(verdict['forward_days'], 5)
+        self.assertEqual(verdict['required_days'], evolution.MIN_EFFECTIVE_DAYS)
+        self.assertLess(verdict['required_days'], 139)
+
+    def test_a_noisier_tape_never_lowers_the_bar(self):
+        """Calibration may only shrink the horizon, never inflate the evidence.
+
+        If the observed spread exceeds the declared prior, the prior wins. A
+        trial whose differences are huge must still wait for a large sample;
+        otherwise the same arithmetic that speeds up a quiet policy would let a
+        volatile one call five wild days significant.
+        """
+        start = date(2026, 1, 1)
+        deltas = [80, -90, 110, -70, 95]
+        days = [{'day': (start + timedelta(days=i)).isoformat(),
+                 'return_bps': [10, 10 + delta], 'covered_buckets': 80}
+                for i, delta in enumerate(deltas, start=1)]
+        replay = {'formed_on': start.isoformat(),
+                  'policy': {'kind': 'weak_entry_buffer', 'points': 5},
+                  'fill_timing': 'next_executable_snapshot', 'days': days}
+        verdict = evolution.evaluate(replay, expected_bps=25, pilot_stdev_bps=100)
+        self.assertGreater(verdict['required_days'], evolution.MIN_EFFECTIVE_DAYS)
+        self.assertEqual(verdict['status'], 'blocked')
+        self.assertIsNone(verdict['ci95'], 'five noisy days must not produce an interval')
+
     def test_a_short_shared_outage_still_qualifies_at_95_percent_coverage(self):
         start = date(2026, 1, 1)
         days = [{'day': (start + timedelta(days=i)).isoformat(),
