@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+import http.client
 import io
 import json
 import math
@@ -368,11 +369,13 @@ def compute_market_sentiment(quotes: Sequence[Mapping[str, Any]]) -> dict[str, A
     }
 
 
-def build_slot_candidates(quotes: Sequence[Mapping[str, Any]], *, limit: int = 30) -> dict[str, list[dict[str, Any]]]:
+def build_slot_candidates(quotes: Sequence[Mapping[str, Any]], *, limit: int = 30,
+                          ranked: Sequence[Mapping[str, Any]] | None = None) -> dict[str, list[dict[str, Any]]]:
     """Separate, anti-bull-trap candidate pools for steady and aggressive slots."""
     steady_pool: list[tuple[float, dict[str, Any]]] = []
     aggr_pool: list[tuple[float, dict[str, Any]]] = []
-    for item in ranked_candidates(quotes, limit=400):
+    pool = list(ranked[:400]) if ranked is not None else ranked_candidates(quotes, limit=400)
+    for item in pool:
         mom = item.get("momentum_bps") or 0
         pos = item.get("position_in_range_bps")
         amp = item.get("amplitude_bps")
@@ -471,7 +474,8 @@ MARKET_TABLE_COLUMNS = (
 
 def market_table(quotes: Sequence[Mapping[str, Any]], *,
                  limit: int = MARKET_TABLE_LIMIT,
-                 keep: Sequence[str] = ()) -> dict[str, Any]:
+                 keep: Sequence[str] = (),
+                 ranked: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any]:
     """The names worth reading, strongest first, as one compact integer row each.
 
     Coding the columns once keeps a few hundred rows inside a small fraction of
@@ -489,7 +493,7 @@ def market_table(quotes: Sequence[Mapping[str, Any]], *,
     `keep` is how holdings and rule-flagged names join: they are the rows the
     model must still see even when their momentum rank is low.
     """
-    ranked = ranked_candidates(quotes, limit=limit)
+    ranked = list(ranked[:limit]) if ranked is not None else ranked_candidates(quotes, limit=limit)
     wanted = {symbol.upper() for symbol in keep if symbol}
     head = ranked[:min(limit, MARKET_TABLE_HEAD)]
     seen = {item.get("symbol") for item in head}
@@ -562,16 +566,21 @@ def market_digest(snapshot: Mapping[str, Any], *, account: Any,
                     "reason": item.get("reason"),
                 })
     held = held_positions(account, quotes)
+    # One full ranking feeds every view below. Scoring the whole market four
+    # times made preparation a measurable part of the three-minute round.
+    ranked_all = ranked_candidates(quotes, limit=MARKET_TABLE_LIMIT)
+    ranked_head = ranked_all[:DIGEST_CANDIDATES]
     # A held name must stay visible even when its momentum rank is poor: the
     # model is asked for exits and adds on those, and a rule-flagged name is
     # exactly what the prompt tells it to write into blocked_symbols.
     keep = [item.get("symbol") for item in held if isinstance(item, Mapping)]
-    keep += [item.get("symbol") for item in ranked_candidates(quotes)
+    keep += [item.get("symbol") for item in ranked_head
              if (item.get("bull_trap_risk") or 0) >= BULL_TRAP_BLOCK_RISK]
     return {
         "quote_time": snapshot.get("quote_time"),
         "quote_time_estimated": bool(snapshot.get("quote_time_estimated")),
-        "market_table": market_table(quotes, keep=[s for s in keep if s]),
+        "market_table": market_table(quotes, keep=[s for s in keep if s],
+                                     ranked=ranked_all),
         "sample_count": len(quotes),
         "change_distribution": {"up": up, "down": down, "flat": flat},
         "average_amplitude_bps": (round(sum(amplitudes) * 10_000 / len(amplitudes))
@@ -582,8 +591,8 @@ def market_digest(snapshot: Mapping[str, Any], *, account: Any,
         # Only 40 rows, and the model reads them as the shortlist it may act on,
         # so they keep the fields a decision needs rather than being reduced to
         # a pointer into `market_table`.
-        "ranked_candidates": ranked_candidates(quotes),
-        "slot_candidates": build_slot_candidates(quotes),
+        "ranked_candidates": ranked_head,
+        "slot_candidates": build_slot_candidates(quotes, ranked=ranked_all),
         "market_sentiment": compute_market_sentiment(quotes),
         "recent_bull_trap_lessons": extract_bull_trap_lessons(held, trades, quotes),
         "recent_trades": recent,
@@ -707,6 +716,69 @@ def _provider_tokens(payload: Any) -> dict[str, int | None]:
     }
 
 
+MIN_RETRY_SECS = 5.0
+"""Shortest second attempt worth spending.
+
+The retry exists for a provider that rejects the reasoning-off switch or
+returns unusable content. A reasoning answer normally needs 45-60s, so a
+second request with only a few seconds left cannot plausibly finish; it only
+holds the round until the outer deadline abandons it.
+"""
+
+# A provider that ignores the reasoning-off switch can spend the whole output
+# budget on hidden reasoning and return empty content. Once that happens near
+# the output ceiling, a second request cannot finish inside the short retry
+# window; it only holds the round for another timeout.
+REASONING_RETRY_MAX_TOKENS = 3_000
+
+# A reasoning completion needs roughly 45-60 seconds. A theoretical remainder
+# that is larger than the retry timeout is not usable: the retry itself is
+# capped by `retry_limit`. This separates the live path (15 seconds, skip) from
+# the daily review (120 seconds, retry).
+MIN_REASONING_RETRY_SECS = 45.0
+
+# Provider bodies are normally a few hundred KiB. Bound the read so a broken
+# or hostile peer cannot turn one request into unbounded memory use.
+MAX_AI_RESPONSE_BYTES = 8 * 1024 * 1024
+AI_RESPONSE_CHUNK_BYTES = 64 * 1024
+
+
+class _AIResponseTooLarge(Exception):
+    def __init__(self, *, received_bytes: int, limit_bytes: int):
+        super().__init__("AI response exceeded the configured byte limit")
+        self.received_bytes = received_bytes
+        self.limit_bytes = limit_bytes
+
+
+def _read_ai_response(response: Any) -> bytes:
+    """Read a provider body in bounded chunks and reject oversize responses."""
+    body = bytearray()
+    while True:
+        remaining = MAX_AI_RESPONSE_BYTES - len(body)
+        # Ask for one byte beyond the limit so an exactly-sized body still gets
+        # checked for EOF, while an oversized body is rejected before parsing.
+        chunk = response.read(min(AI_RESPONSE_CHUNK_BYTES, remaining + 1))
+        if not chunk:
+            return bytes(body)
+        body.extend(chunk)
+        if len(body) > MAX_AI_RESPONSE_BYTES:
+            raise _AIResponseTooLarge(
+                received_bytes=len(body),
+                limit_bytes=MAX_AI_RESPONSE_BYTES,
+            )
+
+
+def _add_tokens(telemetry: dict[str, Any] | None,
+                usage: Mapping[str, int | None]) -> None:
+    """Accumulate billed tokens across attempts for the round-level log."""
+    if telemetry is None:
+        return
+    for key in ("completion_tokens", "reasoning_tokens"):
+        value = usage.get(key)
+        if value is not None:
+            telemetry[key] = (telemetry.get(key) or 0) + value
+
+
 # Keys that hold the whole market table and the account books. They change only
 # when a position or a quote changes, and putting them AFTER the volatile block
 # would defeat the prompt cache, so they lead.
@@ -796,48 +868,98 @@ def digest_messages(system_prompt: str, digest: Mapping[str, Any]) -> list[dict[
 
 def raw_advice(digest: Mapping[str, Any], *, base_url: str, api_key: str,
                model: str, timeout: float = 30.0,
+               retry_timeout: float | None = None,
                opener: Callable[..., Any] = urllib.request.urlopen,
                log: Log | None = None, round_id: str | None = None,
                monotonic: Callable[[], float] = time.monotonic,
-               system_prompt: str = LIVE_SYSTEM_PROMPT) -> dict[str, Any] | None:
+               system_prompt: str = LIVE_SYSTEM_PROMPT,
+               budget_secs: float | None = None,
+               telemetry: dict[str, Any] | None = None,
+               ai_source: str = "direct") -> dict[str, Any] | None:
     """Transport raw suggestions to Rust, retrying a confirmed empty answer once."""
+    if telemetry is not None:
+        telemetry.update({"ai_source": ai_source, "attempts": 0,
+                          "completion_tokens": None, "reasoning_tokens": None,
+                          "fallback_budget_exhausted": False})
     if not base_url or not api_key:
         if log:
             log.emit("ai_unavailable", round_id=round_id,
                      reason="missing_llm_credentials", attempts=0)
         return None
     started = monotonic()
-    retry_limit = min(timeout, 15.0)
+    retry_limit = min(timeout, 15.0) if retry_timeout is None \
+        else min(timeout, max(0.0, retry_timeout))
     body = {
         "model": model,
         "temperature": 0.2,
-        "max_tokens": 1_200,
+        # The gateway honours `thinking: disabled` on some upstream accounts and
+        # ignores it on others. When it ignores it the live model spends
+        # 9,000-10,000 tokens on hidden reasoning before the JSON, so a 4,000
+        # cap returned `finish_reason=length` with empty `content` on every such
+        # round (measured 26-29s per call). The cap is a ceiling, not a cost.
+        "max_tokens": 32_000,
         "response_format": {"type": "json_object"},
-        # Measured on the live model: with reasoning enabled the 2,000-token
-        # budget was spent entirely on hidden reasoning and the reply was empty
-        # every round, so the scheduler paid for a retry each time. Asking for
-        # the JSON directly answers in ~3s for ~4.9k tokens instead.
         "thinking": {"type": "disabled"},
     }
     reason = "empty_completion"
     attempts = 0
+    reasoning_exhausted = False
     for attempt in (1, 2):
         request_timeout = timeout
         if attempt == 2:
             elapsed = monotonic() - started
             remaining = timeout + retry_limit - elapsed
-            if remaining < 1.0:
-                reason = "reasoning_retry_budget_exhausted"
+            if budget_secs is not None:
+                # The caller owns the whole AI phase. Its remaining budget,
+                # not this function's local retry allowance, decides whether a
+                # second request can fit. Otherwise a 15s retry could start
+                # after the outer deadline had already run out.
+                remaining = min(remaining, budget_secs - elapsed)
+            remaining_ms = max(0, round(remaining * 1_000))
+            request_timeout = max(0.0, min(retry_limit, remaining))
+            minimum_retry = (MIN_REASONING_RETRY_SECS if reasoning_exhausted
+                             else MIN_RETRY_SECS)
+            if request_timeout < minimum_retry:
+                if reasoning_exhausted:
+                    if telemetry is not None:
+                        telemetry["retry_skipped"] = reason
+                        telemetry["retry_window_ms"] = round(
+                            request_timeout * 1_000)
+                    if log:
+                        log.emit("ai_retry_skipped", round_id=round_id,
+                                 ai_source=ai_source, reason=reason,
+                                 stage="second_attempt",
+                                 remaining_ms=remaining_ms,
+                                 request_window_ms=round(
+                                     request_timeout * 1_000),
+                                 min_required_ms=round(minimum_retry * 1_000))
+                    break
+                reason = "fallback_budget_exhausted"
+                if telemetry is not None:
+                    telemetry["attempts"] = attempts
+                    telemetry["fallback_budget_exhausted"] = True
+                    telemetry["fallback_budget_ms"] = remaining_ms
+                if log:
+                    log.emit("fallback_budget_exhausted", round_id=round_id,
+                             ai_source=ai_source, attempt=2,
+                             stage="second_attempt",
+                             remaining_ms=remaining_ms,
+                             min_required_ms=round(MIN_RETRY_SECS * 1_000))
                 break
-            request_timeout = min(retry_limit, remaining)
             # The first call already asked for direct JSON; the fallback is for
             # a provider that rejects that switch, so allow reasoning room.
             body.pop("thinking", None)
-            body["max_tokens"] = 8_000
+            body["max_tokens"] = 32_000
             if log:
                 log.emit("ai_retry", round_id=round_id, reason=reason,
-                         elapsed_ms=round(elapsed * 1_000))
+                         elapsed_ms=round(elapsed * 1_000),
+                         ai_source=ai_source, remaining_ms=remaining_ms,
+                         request_timeout_ms=round(request_timeout * 1_000))
         attempts = attempt
+        if telemetry is not None:
+            # Record the attempt before the request can be abandoned by the
+            # caller's outer deadline, so the round still accounts for it.
+            telemetry["attempts"] = attempts
         request_at = monotonic()
         usage = _provider_tokens(None)
         status = "request_error"
@@ -851,7 +973,7 @@ def raw_advice(digest: Mapping[str, Any], *, base_url: str, api_key: str,
                          "Authorization": f"Bearer {api_key}"},
                 method="POST")
             with opener(request, timeout=request_timeout) as response:
-                payload = json.loads(response.read().decode("utf-8"))
+                payload = json.loads(_read_ai_response(response).decode("utf-8"))
             usage = _provider_tokens(payload)
             status = "invalid_response"
             choice = payload["choices"][0]
@@ -872,16 +994,29 @@ def raw_advice(digest: Mapping[str, Any], *, base_url: str, api_key: str,
             reason = f"empty_completion:finish_reason={safe_finish}:reasoning_tokens={reasoning}"
             if (attempt == 1 and model.casefold().startswith("deepseek-")
                     and finish == "length" and reasoning):
+                if reasoning >= REASONING_RETRY_MAX_TOKENS:
+                    reason = (f"reasoning_budget_exhausted:finish_reason={safe_finish}:"
+                              f"reasoning_tokens={reasoning}")
+                    reasoning_exhausted = True
                 continue
         except urllib.error.HTTPError as error:
             reason = f"HTTPError: {error.code}"
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError,
+        except _AIResponseTooLarge as error:
+            status = "response_too_large"
+            reason = (f"{status}:limit_bytes={error.limit_bytes}:"
+                      f"received_bytes={error.received_bytes}")
+        except (urllib.error.URLError, http.client.HTTPException,
+                TimeoutError, OSError, ValueError,
                 KeyError, IndexError, TypeError, AttributeError) as error:
             reason = type(error).__name__
         finally:
+            if telemetry is not None:
+                telemetry["attempts"] = attempts
+                _add_tokens(telemetry, usage)
             if log:
-                log.emit("ai_usage", round_id=round_id, attempt=attempt, model=model,
-                         status=status, elapsed_ms=round((monotonic() - request_at) * 1_000),
+                log.emit("ai_usage", round_id=round_id, attempt=attempt,
+                         ai_source=ai_source, model=model, status=status,
+                         elapsed_ms=round((monotonic() - request_at) * 1_000),
                          **usage)
         break
     if log:

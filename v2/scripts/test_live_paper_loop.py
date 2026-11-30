@@ -73,6 +73,17 @@ class AdviceAdapterTests(unittest.TestCase):
                                             "reason": "missing_llm_credentials", "attempts": 0}])
 
 
+def posts_round(url: str) -> bool:
+    """Whether a request targets the live round endpoint.
+
+    Matched on the path rather than the whole URL: the loop started sending
+    `?summary=true` so a round returns counts instead of ~10 000 decision rows,
+    and an `endswith` on the bare path quietly turned "one round was posted" into
+    "zero" in every test that used it.
+    """
+    return url.split("?", 1)[0].endswith("/v2/live/round")
+
+
 class FakeOpener:
     """Mock urlopen; records JSON requests and returns scripted responses."""
 
@@ -220,8 +231,7 @@ class LivePaperLoopTests(unittest.TestCase):
             loop.run_round(config=config, kernel=loop.Kernel(config.api, opener=opener),
                            log=log, state=loop.RoundState(),
                            snapshot=config.feed_builder())
-        self.assertEqual([call for call in opener.calls
-                          if call[1].endswith("/v2/live/round")], [])
+        self.assertEqual([call for call in opener.calls if posts_round(call[1])], [])
         self.assertIn("empty_quote_snapshot", output.getvalue())
 
     def test_round_posts_snapshot_and_logs_kernel_outcome(self):
@@ -236,7 +246,7 @@ class LivePaperLoopTests(unittest.TestCase):
         self.assertTrue(posted)
         methods = [(call[0], call[1], call[2]) for call in opener.calls]
         self.assertEqual(len(methods), 1)
-        self.assertEqual(methods[0][1], "http://kernel.invalid/v2/live/round")
+        self.assertTrue(posts_round(methods[0][1]), methods[0][1])
         self.assertEqual(methods[0][2]["round_id"], "2026-11-13-100300")
         self.assertEqual(methods[0][2]["quote_time"], QUOTE_TIME)
         self.assertEqual(methods[0][2]["fetched_at"], FETCHED_AT)
@@ -304,14 +314,24 @@ class LivePaperLoopTests(unittest.TestCase):
                             llm=json.dumps({"bias": 0, "blocked_symbols": []}))
         config = make_config(opener, ai_on=True)
         fresh = config.feed_builder()
-        # The AI call took 15 minutes: measure the held time, not the clock.
-        with loop.Log(None, stdout=io.StringIO()) as log,                 mock.patch.object(loop.time, "monotonic", side_effect=[100.0, 1000.0]):
+        # The AI call took far longer than MAX_QUOTE_AGE. The round reads the
+        # clock an implementation-defined number of times and `held_since` is
+        # whichever read precedes the AI call, so pinning the sequence by index
+        # measures nothing. Every read instead advances a full interval, which
+        # makes any pair of reads more than MAX_QUOTE_AGE apart -- the condition
+        # this test exists to check.
+        ticks = [0.0]
+
+        def clock():
+            ticks[0] += 1_000.0
+            return ticks[0]
+
+        with loop.Log(None, stdout=io.StringIO()) as log,              mock.patch.object(loop.time, "monotonic", side_effect=clock):
             posted = loop.run_round(
                 config=config, kernel=loop.Kernel(config.api, opener=opener),
                 log=log, state=loop.RoundState(), snapshot=fresh)
         self.assertFalse(posted, "a quote that aged 15 minutes must not trade")
-        self.assertFalse(any(call[1].endswith("/v2/live/round")
-                             for call in opener.calls))
+        self.assertFalse(any(posts_round(call[1]) for call in opener.calls))
 
     def test_a_hung_advice_call_cannot_stall_the_round(self):
         # The 2026-11-24 pattern: connect() to a dead provider stays in
@@ -390,7 +410,12 @@ class LivePaperLoopTests(unittest.TestCase):
                 {"slot": "steady", "cash_cents": 100, "equity_cents": 200,
                  "positions": 1}]},
                  "/trades": [{"round_id": "r", "symbol": "600000.SH"}]},
-            post={"/round": round_response()}, llm=json.dumps(model_json))
+            # A content failure is the case the direct path exists for: the
+            # kernel answered, so repeating it elsewhere is not a double bill.
+            # A timeout is deliberately *not* retried that way.
+            post={"/round": round_response(),
+                  "/settings/ai-advice": {"ok": False, "error": "empty_content"}},
+            llm=json.dumps(model_json))
         config = make_config(opener, ai_on=True)
         with loop.Log(None, stdout=io.StringIO()) as log:
             loop.run_round(config=config,
@@ -409,26 +434,39 @@ class LivePaperLoopTests(unittest.TestCase):
         self.assertEqual(digest["slots"][0]["slot"], "steady")
         self.assertEqual(len(digest["recent_trades"]), 1)
         round_call = next(call for call in opener.calls
-                          if call[1].endswith("/v2/live/round"))
+                          if posts_round(call[1]))
         self.assertEqual(round_call[2]["advice"], {
             "model": "deepseek-v4.1-flash", "raw_advice": model_json})
 
-    def test_llm_failure_still_posts_round_with_no_advice(self):
+    def test_a_provider_timeout_still_posts_the_round_with_no_advice(self):
+        """A dead provider must cost the round its advice, not the round.
+
+        The kernel reports the provider failure itself now, and a timeout is
+        classed as not worth repeating through the direct path -- so the round
+        logs `ai_settings_failed` rather than the adapter's `ai_unavailable`.
+        What matters is unchanged: the round is posted and carries no advice.
+        """
         opener = FakeOpener(get={"/account": {}, "/trades": []},
-                            post={"/round": round_response()},
-                            llm=TimeoutError("model timeout"))
+                            post={"/round": round_response()})
         config = make_config(opener, ai_on=True)
         output = io.StringIO()
-        with loop.Log(None, stdout=output) as log:
-            posted = loop.run_round(
-                config=config, kernel=loop.Kernel(config.api, opener=opener),
-                log=log, state=loop.RoundState(),
-                snapshot=config.feed_builder())
-        self.assertTrue(posted)
-        self.assertIn("ai_unavailable", output.getvalue())
-        round_call = next(call for call in opener.calls
-                          if call[1].endswith("/v2/live/round"))
-        self.assertIsNone(round_call[2]["advice"])
+        real_post = loop.Kernel.post
+
+        def timeout_on_advice(self, path, payload, **kwargs):
+            if path == "/v2/settings/ai-advice":
+                raise TimeoutError("model timeout")
+            return real_post(self, path, payload, **kwargs)
+
+        with mock.patch.object(loop.Kernel, "post", timeout_on_advice):
+            with loop.Log(None, stdout=output) as log:
+                posted = loop.run_round(
+                    config=config, kernel=loop.Kernel(config.api, opener=opener),
+                    log=log, state=loop.RoundState(),
+                    snapshot=config.feed_builder())
+        self.assertTrue(posted, "the round is still posted")
+        self.assertIn("ai_settings_failed", output.getvalue())
+        round_call = next(call for call in opener.calls if posts_round(call[1]))
+        self.assertIsNone(round_call[2]["advice"], "no advice was bought")
 
     def test_close_posts_evolve_once_with_inert_accept_false(self):
         # Exercise the close path directly: one round recorded, then the close
@@ -493,7 +531,7 @@ class LivePaperLoopTests(unittest.TestCase):
         with loop.Log(None, stdout=io.StringIO()) as log:
             loop.run_loop(config, log=log)
         self.assertEqual(len([call for call in opener.calls
-                              if call[1].endswith("/v2/live/round")]), 1)
+                              if posts_round(call[1])]), 1)
         self.assertEqual([call for call in opener.calls
                           if call[1].endswith("/v2/live/evolve")], [])
 
@@ -507,7 +545,7 @@ class LivePaperLoopTests(unittest.TestCase):
             self.assertEqual(loop.run_loop(config, log=log), 0)
         self.assertEqual(config.feed_builder.call_count, 2)
         self.assertEqual(clock.now, beijing("2026-11-13", 10, 6))
-        self.assertEqual(sum(path.endswith("/v2/live/round") for _, path, _ in opener.calls), 1)
+        self.assertEqual(sum(posts_round(path) for _, path, _ in opener.calls), 1)
         events = [json.loads(line)["event"] for line in output.getvalue().splitlines()]
         self.assertEqual(events, ["feed_failed", "round"])
 
@@ -819,11 +857,24 @@ class EmptyCompletionTests(unittest.TestCase):
 
     def _opener(self, payload):
         class FakeResponse:
+            """A response that reads like a real one.
+
+            `read` takes an optional length because the adapter now streams the
+            body in bounded chunks (`_read_ai_response`) instead of calling
+            `read()` with no argument; a stub that only accepts zero arguments
+            turns every call into a TypeError the adapter reports as an empty
+            completion.
+            """
+
             def __init__(self, body):
                 self._body = body
 
-            def read(self):
-                return self._body
+            def read(self, size=-1):
+                if size is None or size < 0:
+                    chunk, self._body = self._body, b""
+                    return chunk
+                chunk, self._body = self._body[:size], self._body[size:]
+                return chunk
 
             def __enter__(self):
                 return self
@@ -1044,7 +1095,11 @@ class AdviceRetryTests(unittest.TestCase):
                                   "raw_advice": {"bias": 5, "confidence": 71}})
         self.assertEqual([call[1] for call in sent], [30])
         self.assertEqual(sent[0][0]["thinking"], {"type": "disabled"})
-        self.assertEqual(sent[0][0]["max_tokens"], 1_200)
+        # 32 000 is a ceiling, not a cost: some gateway accounts ignore
+        # `thinking: disabled` and spend 9-10k tokens on hidden reasoning before
+        # the JSON, so a 1 200 cap returned an empty `content` and the round lost
+        # its advice.
+        self.assertEqual(sent[0][0]["max_tokens"], 32_000)
         self.assertEqual(json.loads(sent[0][0]["messages"][1]["content"]),
                          {"stable": {}, "round": {"sample_count": 3}})
         self.assertEqual(events[0], ("ai_completed", {"round_id": "r1", "attempts": 1,
@@ -1060,7 +1115,10 @@ class AdviceRetryTests(unittest.TestCase):
         self.assertEqual([call[1] for call in sent], [30, 15])
         self.assertEqual(sent[0][0]["thinking"], {"type": "disabled"})
         self.assertNotIn("thinking", sent[1][0])
-        self.assertEqual(sent[1][0]["max_tokens"], 8_000)
+        # The retry keeps the same ceiling: the reason the first attempt came
+        # back empty is usually hidden reasoning, and a smaller cap on the retry
+        # would only fail the same way.
+        self.assertEqual(sent[1][0]["max_tokens"], 32_000)
         self.assertEqual(sent[1][0]["messages"], sent[0][0]["messages"])
         self.assertEqual([event for event, _ in events],
                          ["ai_usage", "ai_retry", "ai_completed", "ai_usage"])
@@ -1110,7 +1168,10 @@ class AdviceRetryTests(unittest.TestCase):
         self.assertEqual(len(sent), 1)
         self.assertEqual(events[-1][0], "ai_unavailable")
         self.assertEqual(events[-1][1]["attempts"], 1)
-        self.assertEqual(events[-1][1]["reason"], "reasoning_retry_budget_exhausted")
+        # One label for "the round had no budget left for another attempt";
+        # it used to be `reasoning_retry_budget_exhausted`, which described the
+        # mechanism rather than the outcome.
+        self.assertEqual(events[-1][1]["reason"], "fallback_budget_exhausted")
 
     def test_usage_is_recorded_per_attempt_without_response_or_credentials(self):
         initial = {**self.empty, "usage": {
@@ -1127,12 +1188,17 @@ class AdviceRetryTests(unittest.TestCase):
         self.assertIsNotNone(result)
         self.assertEqual(len(sent), 2)
         usage = [fields for event, fields in events if event == "ai_usage"]
+        # `ai_source` was added so a round can say which path answered: the
+        # kernel path and the direct fallback were previously indistinguishable
+        # in the usage log.
         self.assertEqual(usage, [
             {"round_id": "r1", "attempt": 1, "model": "deepseek-v4.1-flash",
+             "ai_source": "direct",
              "status": "empty_completion", "elapsed_ms": 7000,
              "prompt_tokens": 1200, "completion_tokens": 2000, "total_tokens": 3200,
              "reasoning_tokens": 2000, "cached_prompt_tokens": 1024},
             {"round_id": "r1", "attempt": 2, "model": "deepseek-v4.1-flash",
+             "ai_source": "direct",
              "status": "completed", "elapsed_ms": 4000,
              "prompt_tokens": 1200, "completion_tokens": 70, "total_tokens": None,
              "reasoning_tokens": 0, "cached_prompt_tokens": 800},
@@ -1146,8 +1212,12 @@ class AdviceRetryTests(unittest.TestCase):
     def test_round_submits_recovered_advice_once(self):
         fixtures = iter((self.empty, self.good))
         provider_calls = []
-        kernel_opener = FakeOpener(get={"/account": {}, "/trades": []},
-                                   post={"/round": round_response()})
+        kernel_opener = FakeOpener(
+            get={"/account": {}, "/trades": []},
+            # The kernel declines without a provider-shaped reason, which is what
+            # lets the scheduler fall back to the direct path and retry.
+            post={"/round": round_response(),
+                  "/settings/ai-advice": {"ok": False, "error": "empty_content"}})
 
         def opener(request, timeout=None):
             if request.full_url.endswith("/chat/completions"):
@@ -1162,7 +1232,7 @@ class AdviceRetryTests(unittest.TestCase):
                 log=log, state=loop.RoundState(), snapshot=config.feed_builder()))
         self.assertEqual(len(provider_calls), 2)
         posts = [call[2] for call in kernel_opener.calls
-                 if call[1].endswith("/v2/live/round")]
+                 if posts_round(call[1])]
         self.assertEqual(len(posts), 1)
         self.assertEqual(posts[0]["advice"], {
             "model": config.llm_model, "raw_advice": {"bias": 5, "confidence": 71}})

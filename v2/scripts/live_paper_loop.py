@@ -22,8 +22,10 @@ import json
 import math
 import os
 from pathlib import Path
+from queue import Empty, Queue
 import sys
 import time
+import threading
 import urllib.error
 import urllib.request
 from typing import Any, Callable, Mapping, Sequence
@@ -48,6 +50,7 @@ DEFAULT_CLOSE = "15:00"
 DEFAULT_TIMEZONE = "Asia/Shanghai"
 DEFAULT_LOG_PATH = (Path(__file__).resolve().parent.parent
                     / "work" / "live" / "intraday-loop.log")
+ROUND_SUMMARY_PATH = "/v2/live/round?summary=true"
 MORNING_OPEN, MORNING_CLOSE = time_cls(9, 30), time_cls(11, 30)
 # How many ranked candidates join the holdings in the news watch list. This
 # only widens substring matching against the market wires already fetched, so
@@ -180,12 +183,17 @@ def seconds_to_next_boundary(at: datetime, interval: int) -> float:
 
 # ---- HTTP transport ------------------------------------------------------
 
+def json_payload_bytes(payload: Mapping[str, Any]) -> bytes:
+    return json.dumps(
+        payload, ensure_ascii=False, allow_nan=False,
+        separators=(",", ":")).encode("utf-8")
+
+
 def http_json(url: str, payload: Mapping[str, Any] | None = None, *,
               timeout: float = 30.0,
               opener: Callable[..., Any] = urllib.request.urlopen) -> Any:
     """One JSON request/response. Caller handles HTTP failures explicitly."""
-    data = None if payload is None else json.dumps(
-        payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    data = None if payload is None else json_payload_bytes(payload)
     request = urllib.request.Request(
         url, data=data,
         headers={"Content-Type": "application/json"} if data else {},
@@ -220,12 +228,16 @@ class Kernel:
     def _url(self, path: str) -> str:
         return self.api + path
 
-    def get(self, path: str) -> Any:
-        return http_json(self._url(path), timeout=self.timeout,
+    def get(self, path: str, *, timeout: float | None = None) -> Any:
+        return http_json(self._url(path), timeout=self.timeout if timeout is None else timeout,
                          opener=self.opener)
 
-    def post(self, path: str, payload: Mapping[str, Any]) -> Any:
-        return http_json(self._url(path), payload, timeout=self.timeout,
+    def post(self, path: str, payload: Mapping[str, Any], *,
+             timeout: float | None = None) -> Any:
+        # The advice endpoint inherits the kernel's own blocking AI call, which
+        # legitimately runs 45-60s; the 30s default is for cheap reads.
+        return http_json(self._url(path), payload,
+                         timeout=self.timeout if timeout is None else timeout,
                          opener=self.opener)
 
 
@@ -327,15 +339,29 @@ def blocked_top3(decisions: Any) -> list[list[Any]]:
 def round_log_fields(response: Any) -> dict[str, Any]:
     body = response if isinstance(response, Mapping) else {}
     decisions = body.get("decisions")
+    decision_count = body.get("decision_count")
+    response_top3 = body.get("blocked_top3")
     trades = body.get("trades")
     ai = body.get("ai") if isinstance(body.get("ai"), Mapping) else {}
     equity = body.get("equity") if isinstance(body.get("equity"), Mapping) else {}
+    if isinstance(decision_count, int) and not isinstance(decision_count, bool):
+        count = decision_count
+    elif isinstance(decisions, list):
+        count = len(decisions)
+    else:
+        count = None
+    if isinstance(response_top3, list):
+        top3 = response_top3
+    elif isinstance(decisions, list):
+        top3 = blocked_top3(decisions)
+    else:
+        top3 = []
     return {
-        "decisions": len(decisions) if isinstance(decisions, list) else None,
+        "decisions": count,
         "trades": len(trades) if isinstance(trades, list) else None,
         "equity": equity.get("equity_cents"),
         "ai": {"ok": ai.get("ok"), "error": ai.get("error")},
-        "blocked_top3": blocked_top3(decisions if isinstance(decisions, list) else []),
+        "blocked_top3": top3,
     }
 
 
@@ -396,9 +422,57 @@ class RoundState:
         }
 
 
+ROUND_POST_ATTEMPTS = 2
+ROUND_POST_RETRY_SECS = 2.0
+
+
+def round_post_retryable(error: BaseException) -> bool:
+    """Only transient transport/server failures are safe to repeat.
+
+    The kernel keys a round by ``round_id`` and returns the stored outcome for
+    a duplicate POST, so retrying cannot double-fill a trade. A 4xx is the
+    request itself (schema or body size) and would fail identically.
+    """
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code in (408, 425, 429) or error.code >= 500
+    return isinstance(error, (urllib.error.URLError, TimeoutError,
+                              ConnectionError, OSError))
+
+
+def round_post_error_fields(error: BaseException) -> dict[str, Any]:
+    """Stable failure labels without guessing from the exception's text."""
+    status = error.code if isinstance(error, urllib.error.HTTPError) else None
+    if status == 413:
+        kind = "payload_too_large"
+    elif status == 422:
+        kind = "schema_rejected"
+    elif status is not None and 400 <= status < 500:
+        kind = "client_rejected"
+    elif status is not None:
+        kind = "server_error"
+    else:
+        kind = "transport_error"
+    return {"http_status": status, "error_kind": kind}
+
+
+def settings_direct_retryable(reason: str) -> bool:
+    """Whether a kernel advice failure is worth repeating through the direct path.
+
+    A timeout or a connection failure means the provider is still busy or
+    unreachable; sending the same large prompt again only queues a second
+    request and can bill the round twice. Content, parse, and HTTP-status
+    failures are different: the kernel answered, so the direct path may work.
+    """
+    text = reason.casefold()
+    return not any(marker in text for marker in
+                   ("timeout", "deadline", "not_configured",
+                    "ai_http_error: io:", "connection reset", "connection refused"))
+
+
 def run_round(*, config: "Config", kernel: Kernel, log: Log,
               state: RoundState, snapshot: Mapping[str, Any] | None = None) -> bool:
     """Execute one scheduled round. Returns whether a round was POSTed."""
+    round_started = time.monotonic()
     if snapshot is None:
         try:
             snapshot = config.feed_builder(
@@ -430,6 +504,15 @@ def run_round(*, config: "Config", kernel: Kernel, log: Log,
     held_since = time.monotonic()
 
     advice = None
+    ai_started = None
+    prep_ms = None
+    ai_ms = 0
+    ai_source = "disabled" if not config.ai_on else "none"
+    ai_attempts = 0
+    fallback_budget_ms = None
+    fallback_budget_exhausted = False
+    completion_tokens = None
+    reasoning_tokens = None
     if config.ai_on:
         account = trades = None
         try:
@@ -455,19 +538,24 @@ def run_round(*, config: "Config", kernel: Kernel, log: Log,
         held, candidates = news_watch_scope(digest)
         # Per-symbol lookups are the slow part, so only holdings get one; the
         # ranked names still match against the two market wires already in hand.
-        news_block = optional_block(
-            "news", lambda: fetch_news_block(
+        blocks = fetch_optional_blocks([
+            ("news", lambda: fetch_news_block(
                 snapshot, held + candidates,
-                per_symbol_watch=held[:NEWS_PER_SYMBOL_LIMIT]))
-        digest = attach_news(digest, news_block)
-        digest = attach_hot(digest, optional_block("heat", fetch_heat_block))
-        digest = attach_northbound(
-            digest, optional_block("northbound", fetch_northbound_block))
+                per_symbol_watch=held[:NEWS_PER_SYMBOL_LIMIT])),
+            ("heat", fetch_heat_block),
+            ("northbound", fetch_northbound_block),
+        ], log=log, round_id=round_id)
+        digest = attach_news(digest, blocks["news"])
+        digest = attach_hot(digest, blocks["heat"])
+        digest = attach_northbound(digest, blocks["northbound"])
         digest = attach_track_record(digest, config.track_record)
         if config.resident_memory:
             digest = attach_resident_memory(digest, config.resident_memory)
         settings_used = False
         direct_ok = False
+        ai_started = time.monotonic()
+        prep_ms = max(0, round((ai_started - round_started) * 1_000))
+        ai_source = "settings"
         try:
             # `urllib`'s timeout bounds a single socket operation, not the
             # handshake: an unreachable provider leaves connect() in SYN-SENT
@@ -475,33 +563,59 @@ def run_round(*, config: "Config", kernel: Kernel, log: Log,
             # request a wall-clock deadline so one dead endpoint cannot cost
             # the session its rounds.
             answered, settings_resp, settings_error = _with_deadline_result(
-                lambda: kernel.post("/v2/settings/ai-advice", digest),
+                # The kernel's advice call blocks on the provider for 45-60s on
+                # a reasoning answer, so the socket has to outlive that. With
+                # the 30s default every real answer was cut off and mislabelled
+                # as a deadline.
+                lambda: kernel.post("/v2/settings/ai-advice", digest,
+                                    timeout=AI_DEADLINE_SECS + 5),
                 seconds=AI_DEADLINE_SECS, label="ai")
             if answered and isinstance(settings_resp, dict) and (settings_resp.get("ok") or settings_resp.get("disabled")):
                 advice = settings_resp.get("advice")
                 settings_used = True
+                usage = settings_resp.get("usage") or {}
+                usage = usage if isinstance(usage, Mapping) else {}
+                reported = usage.get("attempts")
+                disabled = bool(settings_resp.get("disabled"))
+                if disabled:
+                    ai_attempts = 0
+                elif type(reported) is int and reported > 0:
+                    ai_attempts = reported
+                else:
+                    ai_attempts = 1
+                ai_source = "disabled" if disabled else "settings"
+                completion_tokens = usage.get("completion_tokens")
+                reasoning_tokens = usage.get("reasoning_tokens")
+                prompt_tokens = usage.get("prompt_tokens")
+                total_tokens = usage.get("total_tokens")
+                if (completion_tokens is None
+                        and type(prompt_tokens) is int and type(total_tokens) is int):
+                    completion_tokens = max(0, total_tokens - prompt_tokens)
                 # The kernel owns this call, so only it can report what the
                 # provider billed. Without this the round logged no usage at all
                 # and prompt-cache behaviour was invisible.
-                usage = settings_resp.get("usage") or {}
-                log.emit("ai_usage", round_id=round_id, attempt=usage.get("attempts") or 1,
-                         model=config.llm_model, status="completed",
+                log.emit("ai_usage", round_id=round_id,
+                         attempt=ai_attempts, attempts=ai_attempts,
+                         ai_source=ai_source, model=config.llm_model,
+                         status="disabled" if disabled else "completed",
                          prompt_tokens=usage.get("prompt_tokens"),
                          cached_prompt_tokens=usage.get("cached_prompt_tokens"),
                          total_tokens=usage.get("total_tokens"),
-                         path="settings")
+                         completion_tokens=completion_tokens,
+                         reasoning_tokens=reasoning_tokens)
             elif answered:
                 # The kernel answered and refused. Say why instead of leaving
                 # the round with a bare advice=false, then fall back as before.
                 reason = settings_resp.get("error") if isinstance(settings_resp, dict) else "no_response"
                 log.emit("ai_settings_failed", round_id=round_id, error=str(reason))
-                direct_ok = True
+                direct_ok = settings_direct_retryable(str(reason))
             elif settings_error is not None:
                 # It answered with an HTTP error: still a response, so the
                 # endpoint is reachable but unusable.
                 log.emit("ai_settings_failed", round_id=round_id,
                          error=f"{type(settings_error).__name__}: {settings_error}")
-                direct_ok = True
+                direct_ok = settings_direct_retryable(
+                    f"{type(settings_error).__name__}: {settings_error}")
             else:
                 # Deadline hit. The kernel's own request may still be running,
                 # so a second 166k-token call would bill the prompt twice.
@@ -510,17 +624,53 @@ def run_round(*, config: "Config", kernel: Kernel, log: Log,
         except Exception as error:  # noqa: BLE001 - report, then decide on fallback
             log.emit("ai_settings_failed", round_id=round_id,
                      error=f"{type(error).__name__}: {error}")
-            direct_ok = True
+            direct_ok = settings_direct_retryable(f"{type(error).__name__}: {error}")
         if not settings_used and direct_ok:
             # Give the transport a timeout inside the deadline so it fails on
             # its own terms and logs a real reason, rather than being abandoned.
-            advice = _with_deadline(
-                lambda: raw_advice(digest, base_url=config.llm_base,
-                                   api_key=config.llm_key, model=config.llm_model,
-                                   timeout=AI_DEADLINE_SECS - 2,
-                                   opener=config.opener, log=log, round_id=round_id),
-                seconds=AI_DEADLINE_SECS, label="ai-direct")
+            # `AI_DEADLINE_SECS` bounds the AI phase as a whole, so a kernel
+            # call that already burned 110s leaves the direct attempt only the
+            # remainder instead of starting a fresh budget window.
+            remaining = max(0.0, AI_DEADLINE_SECS - (time.monotonic() - ai_started))
+            fallback_budget_ms = max(0, round(remaining * 1_000))
+            ai_source = "direct"
+            if remaining < MIN_DIRECT_FALLBACK_SECS:
+                fallback_budget_exhausted = True
+                log.emit("fallback_budget_exhausted", round_id=round_id,
+                         ai_source="direct", stage="direct_attempt",
+                         remaining_ms=fallback_budget_ms,
+                         min_required_ms=round(MIN_DIRECT_FALLBACK_SECS * 1_000))
+            else:
+                direct = {}
+                advice = _with_deadline(
+                    lambda: raw_advice(
+                        digest, base_url=config.llm_base,
+                        api_key=config.llm_key, model=config.llm_model,
+                        timeout=max(1.0, remaining - 2),
+                        opener=config.opener, log=log, round_id=round_id,
+                        budget_secs=remaining, telemetry=direct,
+                        ai_source="direct"),
+                    seconds=remaining, label="ai-direct")
+                ai_attempts = direct.get("attempts", 0)
+                completion_tokens = direct.get("completion_tokens")
+                reasoning_tokens = direct.get("reasoning_tokens")
+                fallback_budget_ms = direct.get("fallback_budget_ms",
+                                                fallback_budget_ms)
+                fallback_budget_exhausted = bool(
+                    direct.get("fallback_budget_exhausted"))
 
+    if config.ai_on and ai_started is not None:
+        ai_ms = max(0, round((time.monotonic() - ai_started) * 1_000))
+    ai_observation = {
+        "prep_ms": prep_ms,
+        "ai_ms": ai_ms,
+        "ai_source": ai_source,
+        "attempts": ai_attempts,
+        "fallback_budget_ms": fallback_budget_ms,
+        "fallback_budget_exhausted": fallback_budget_exhausted,
+        "completion_tokens": completion_tokens,
+        "reasoning_tokens": reasoning_tokens,
+    }
     # The AI call can take long enough for the quote to age out; the freshness
     # rule has to hold at the moment of posting, not only at ingest.
     if config.ai_on:
@@ -529,9 +679,12 @@ def run_round(*, config: "Config", kernel: Kernel, log: Log,
                 snapshot, elapsed=timedelta(seconds=time.monotonic() - held_since))
         except StaleQuote as error:
             log.emit("round_skipped", round_id=round_id, reason=str(error),
-                     quote_time=snapshot.get("quote_time"))
+                     quote_time=snapshot.get("quote_time"), **ai_observation)
             return False
 
+    if prep_ms is None:
+        ai_observation["prep_ms"] = max(
+            0, round((time.monotonic() - round_started) * 1_000))
     payload = {
         "round_id": round_id,
         "quote_time": snapshot.get("quote_time"),
@@ -541,17 +694,50 @@ def run_round(*, config: "Config", kernel: Kernel, log: Log,
         "note": "live_paper_loop transport" if not config.ai_on
                 else "live_paper_loop transport with raw LLM advice",
     }
-    try:
-        response = kernel.post("/v2/live/round", payload)
-    except Exception as error:  # noqa: BLE001 - transport reports and continues
+    post_attempts = 0
+    response = None
+    # `round_post_failed.attempts` counts HTTP attempts; keep the AI attempt
+    # count out of the way so one event cannot carry two meanings for it.
+    failure_observation = {
+        key: value for key, value in ai_observation.items()
+        if key != "attempts"
+    }
+    request_bytes = len(json_payload_bytes(payload))
+    while post_attempts < ROUND_POST_ATTEMPTS:
+        post_attempts += 1
+        try:
+            response = kernel.post(ROUND_SUMMARY_PATH, payload)
+            break
+        except Exception as error:  # noqa: BLE001 - transport reports and continues
+            if (post_attempts < ROUND_POST_ATTEMPTS
+                    and round_post_retryable(error)):
+                log.emit("round_post_retry", round_id=round_id,
+                         attempt=post_attempts,
+                         reason=f"{type(error).__name__}: {error}",
+                         delay_ms=round(ROUND_POST_RETRY_SECS * 1_000))
+                time.sleep(ROUND_POST_RETRY_SECS)
+                continue
+            log.emit("round_post_failed", round_id=round_id,
+                     reason=f"{type(error).__name__}: {error}",
+                     attempts=post_attempts,
+                     request_bytes=request_bytes,
+                     **round_post_error_fields(error),
+                     **failure_observation)
+            return False
+    if response is None:
         log.emit("round_post_failed", round_id=round_id,
-                 reason=f"{type(error).__name__}: {error}")
+                 reason="round_post_no_response", attempts=post_attempts,
+                 request_bytes=request_bytes, http_status=None,
+                 error_kind="no_response",
+                 **failure_observation)
         return False
     state.record(round_id, response)
     log.emit("round", round_id=round_id, quote_time=payload["quote_time"],
              quote_time_estimated=bool(snapshot.get("quote_time_estimated")),
              history_status=(snapshot.get("history") or {}).get("status"),
              sample_count=len(quotes), advice=advice is not None,
+             post_attempts=post_attempts, request_bytes=request_bytes,
+             **ai_observation,
              **round_log_fields(response))
     return True
 
@@ -787,22 +973,30 @@ def refresh_resident_block(path: str | None, ledger_db: str | None,
         return load_resident_block(path)
 
 
-AI_DEADLINE_SECS = 45.0
+AI_DEADLINE_SECS = 150.0
 """Wall-clock ceiling for one advice request.
 
 This bound has to cover the kernel's *whole* attempt sequence, not one HTTP
 call: the kernel tries twice (a direct-JSON request with reasoning off, then a
-reasoning request with a larger cap) at `ai_timeout_secs` each. Those two
-settings spent a day disagreeing -- the kernel was configured for 60s per
-attempt, so it could run for 120s while this deadline gave up at 26s, and every
-round logged `settings_deadline_exceeded` with a perfectly healthy provider.
-`ai_timeout_secs` is 20, so two attempts fit inside this ceiling. The earlier
-26s ceiling could not cover even one attempt that ran to its own limit, so every
-round gave up while the kernel was still waiting on a healthy provider.
+reasoning request with a larger cap) at `ai_timeout_secs` each. Measured on the
+live model with a 21k-token digest, a reasoning answer takes 45-60s (8k-11k
+reasoning tokens), so `ai_timeout_secs` is 110 and the first attempt fits inside
+this ceiling. The second attempt is cut by the ceiling and the round fails
+closed instead of stalling the scheduler. When the kernel itself times out, the
+loop does not spend the remaining ~20s on a duplicate prompt; a direct fallback
+only runs for content, parse, or HTTP-status failures.
 
 The ceiling also exists for the failure mode the kernel cannot see: connect() to
 a dead host sitting in SYN-SENT, where no per-socket timer fires and the round
 would otherwise wait far longer than any budget.
+"""
+
+MIN_DIRECT_FALLBACK_SECS = 30.0
+"""Shortest direct fallback worth starting.
+
+Below this the outer AI deadline cannot fit a request plus the freshness and
+posting work that follows. This also keeps a kernel timeout from spending the
+last ~20 seconds on a duplicate prompt while the provider is still busy.
 """
 
 NEWS_DEADLINE_SECS = 20.0
@@ -836,20 +1030,89 @@ wall time keeps the check free of a clock the tests already control elsewhere.
 """
 
 _enrichment_skip: dict[str, int] = {}
+_enrichment_lock = threading.Lock()
+_enrichment_inflight: set[str] = set()
 
 
 def optional_block(name: str, work: Callable[[], Any]) -> Any:
     """Fetch an additive block, skipping it while its last attempt failed."""
-    remaining = _enrichment_skip.get(name, 0)
-    if remaining > 0:
-        _enrichment_skip[name] = remaining - 1
-        return None
-    block = work()
-    if block:
-        _enrichment_skip.pop(name, None)
-    else:
-        _enrichment_skip[name] = ENRICHMENT_SKIP_ROUNDS
+    with _enrichment_lock:
+        remaining = _enrichment_skip.get(name, 0)
+        if remaining > 0:
+            _enrichment_skip[name] = remaining - 1
+            return None
+        # A second caller for the same block joins no work in flight. The
+        # scheduler is single-instance, but this prevents a race between the
+        # three concurrent enrichment workers from doubling a provider call.
+        if name in _enrichment_inflight:
+            return None
+        _enrichment_inflight.add(name)
+    try:
+        block = work()
+    finally:
+        with _enrichment_lock:
+            _enrichment_inflight.discard(name)
+    with _enrichment_lock:
+        if block:
+            _enrichment_skip.pop(name, None)
+        else:
+            _enrichment_skip[name] = ENRICHMENT_SKIP_ROUNDS
     return block
+
+
+def fetch_optional_blocks(specs: Sequence[tuple[str, Callable[[], Any]]],
+                          *, log: Log | None = None,
+                          round_id: str | None = None) -> dict[str, Any]:
+    """Fetch additive blocks concurrently without adding an outer thread pool.
+
+    Each ``fetch_*_block`` keeps its own wall-clock deadline (news 20s, heat
+    and northbound 6s) and turns timeouts/errors into ``None``. A dedicated
+    daemon thread per block avoids nesting an extra ``ThreadPoolExecutor``
+    around those existing deadline workers, so one hung provider cannot occupy
+    a pool slot needed by another block. ``optional_block`` still owns the
+    shared cooldown under a lock.
+    """
+    if not specs:
+        return {}
+    results: dict[str, Any] = {}
+    finished: Queue[tuple[str, Any]] = Queue()
+
+    def run(name: str, work: Callable[[], Any]) -> None:
+        try:
+            value = optional_block(name, work)
+        except Exception:  # noqa: BLE001 - additive data is never a precondition
+            with _enrichment_lock:
+                _enrichment_skip[name] = ENRICHMENT_SKIP_ROUNDS
+            value = None
+        finished.put((name, value))
+
+    threads = []
+    for name, work in specs:
+        thread = threading.Thread(target=run, args=(name, work),
+                                  name=f"live-enrich-{name}", daemon=True)
+        thread.start()
+        threads.append(thread)
+
+    # The block functions enforce their own tighter deadlines. This overall
+    # wait is only a safety net for a bug in one of them.
+    safety_seconds = max(NEWS_DEADLINE_SECS, ENRICH_DEADLINE_SECS) + 2.0
+    deadline = time.monotonic() + safety_seconds
+    while len(results) < len(specs):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            name, value = finished.get(timeout=remaining)
+        except Empty:
+            break
+        results[name] = value
+    for name, _work in specs:
+        if name not in results:
+            results[name] = None
+            if log:
+                log.emit("enrichment_deadline", round_id=round_id,
+                         block=name, safety_ms=round(safety_seconds * 1_000))
+    return {name: results[name] for name, _work in specs}
 
 
 def _kernel_unreachable(error: BaseException) -> bool:
@@ -897,11 +1160,24 @@ def _with_deadline_result(work: Callable[[], Any],
     from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
     pool = ThreadPoolExecutor(max_workers=1)
     try:
-        return True, pool.submit(work).result(timeout=seconds), None
-    except FutureTimeout:
-        return False, None, None
-    except Exception as error:  # noqa: BLE001 - additive data is never a precondition
-        return False, None, error
+        future = pool.submit(work)
+        try:
+            return True, future.result(timeout=seconds), None
+        except FutureTimeout:
+            # Python 3.11 made ``concurrent.futures.TimeoutError`` an alias of
+            # the built-in ``TimeoutError``, so a worker that raised *its own*
+            # socket timeout arrives here too. Treating that as our wall clock
+            # hid every slow provider behind `settings_deadline_exceeded` and
+            # skipped the direct fallback. Only a future that is still running
+            # means the deadline really expired.
+            if future.done():
+                try:
+                    return True, future.result(), None
+                except BaseException as error:  # noqa: BLE001 - reported, not raised
+                    return False, None, error
+            return False, None, None
+        except Exception as error:  # noqa: BLE001 - additive data is never a precondition
+            return False, None, error
     finally:
         # Do not join: the abandoned call may still be waiting on a socket.
         pool.shutdown(wait=False, cancel_futures=True)
