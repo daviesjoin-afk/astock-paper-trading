@@ -37,11 +37,17 @@ def status(url, timeout=8):
         return 0
 
 report["health"] = status("http://127.0.0.1:18765/v2/health")
+# The reverse tunnel on 18788 was the LLM path before the provider became
+# reachable directly. It is reported but no longer raises an issue: on
+# 2026-12-01 the relay was up while its upstream had been refusing connections
+# since 2026-11-30 15:16, nothing was connecting to it, and `llm_chat` below
+# answered 200 against the real endpoint in the same run. Keeping it a hard
+# failure would have left the probe red forever for a path nothing uses.
 report["tunnel"] = status("http://127.0.0.1:18788/v1/models", timeout=5)
 if report["health"] != 200:
     issues.append("health=%s" % report["health"])
 if report["tunnel"] not in (401, 200):
-    issues.append("tunnel=%s" % report["tunnel"])
+    report["tunnel_note"] = "unused: LLM reaches the provider directly"
 
 # --- rounds ---------------------------------------------------------------
 c = sqlite3.connect("file:/var/lib/astock-live/intraday.sqlite3?mode=ro", uri=True)
@@ -86,14 +92,17 @@ if slot_total != acc["cash_cents"]:
     issues.append("slot_cash_mismatch=%d" % (slot_total - acc["cash_cents"]))
 
 # --- LLM provider ---------------------------------------------------------
-# The tunnel answering 401 only proves the socket is up. A 502 from the upstream
-# means every account is in rate-limit cooldown, which silently removes the AI
-# from every round. That is what happened on 2026-11-24..26.
+# A 502 from the upstream means every account is in rate-limit cooldown, which
+# silently removes the AI from every round. That is what happened on
+# 2026-11-24..26. This probe is the only check that exercises the path the
+# rounds actually use (`ASTOCK_LLM_BASE`), which is why it, not `tunnel`, is
+# what raises an issue.
 try:
-    base = os.environ.get("ASTOCK_LLM_BASE", "http://127.0.0.1:18788/v1").rstrip("/")
+    base = os.environ.get("ASTOCK_LLM_BASE", "").rstrip("/")
     key = os.environ.get("ASTOCK_LLM_KEY", "")
     model = os.environ.get("ASTOCK_LLM_MODEL", "")
-    missing = [name for name, value in (("key", key), ("model", model)) if not value]
+    missing = [name for name, value in
+               (("base", base), ("key", key), ("model", model)) if not value]
     if missing:
         report["llm_chat"] = "config_missing"
         issues.append("llm_config_missing=%s" % "+".join(missing))
