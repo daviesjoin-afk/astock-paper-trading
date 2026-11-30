@@ -27,14 +27,15 @@ already_current() {
     # Prints the covered session and returns 0 when the file is complete.
     $PY - "$OUT" "$CALENDAR" "$UNIVERSE" <<'PY'
 import json, sys
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
 out_path, calendar_path, universe_path = sys.argv[1:4]
 KEEP_DAYS, STRICT_DAYS = 60, 20
 try:
     calendar = json.loads(Path(calendar_path).read_text(encoding="utf-8"))
-    today = datetime.now(timezone(timedelta(hours=8))).date()
+    now = datetime.now(timezone(timedelta(hours=8)))
+    today = now.date()
     start = date.fromisoformat(calendar["coverage_start"])
     end = date.fromisoformat(calendar["coverage_end"])
     if not start <= today <= end:
@@ -46,7 +47,18 @@ try:
         while first <= last:
             holidays.add(first)
             first += timedelta(days=1)
-    previous = today - timedelta(days=1)
+    # The session the file must already cover is the newest CLOSED one. The
+    # timer runs at 00:20, when that is yesterday -- but this guard is also
+    # reached by hand after the close, and then yesterday is one session too
+    # old. On 2026-11-30 a manual run at 23:01 reported "already_current
+    # through_day=2026-11-27" and skipped the rebuild, while 11-30 had closed
+    # 8 hours earlier and its package was published (52 832 rows confirmed).
+    # Taking the max of "yesterday" and "today once it is past the close" makes
+    # the answer depend on what the market has done, not on when the script
+    # happens to run.
+    CLOSE = time(15, 0)
+    today_sealed = now.weekday() < 5 and today not in holidays and now.time() >= CLOSE
+    previous = today if today_sealed else today - timedelta(days=1)
     while previous >= start and (previous.weekday() >= 5 or previous in holidays):
         previous -= timedelta(days=1)
     if previous < start:
