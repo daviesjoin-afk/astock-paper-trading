@@ -15,6 +15,7 @@ supplies a price, a trading day, or a market-state decision.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time as time_cls, timedelta, timezone
 import json
 import math
@@ -40,6 +41,10 @@ DEFAULT_UNIVERSE = SCRIPTS_DIR.parent / "work" / "live-a-universe.txt"
 # The upstream caps a request at 800 codes (1000 returns HTTP 414), so this is
 # the largest safe batch; the per-request round-trip, not parsing, dominates.
 DEFAULT_BATCH_SIZE = 800
+# Batches run concurrently: they are independent requests to one host, so the
+# pull should cost the slowest batch rather than their sum. Four is deliberately
+# modest -- the point is to stop waiting in turn, not to load the endpoint.
+DEFAULT_FETCH_WORKERS = 4
 DEFAULT_HISTORY_DAYS = 20
 SOURCE_NAME = "tencent_quote"
 SYMBOL_LENGTH = 6
@@ -329,10 +334,33 @@ def source_datetime(value: Any) -> datetime | None:
 
 
 def fetch_snapshots(symbols: Sequence[str], *, batch_size: int = DEFAULT_BATCH_SIZE,
-                    client: Any | None = None) -> dict[str, Mapping[str, Any]]:
-    """Fetch all batches through PublicClient and merge their returned dicts."""
+                    client: Any | None = None,
+                    workers: int = DEFAULT_FETCH_WORKERS,
+                    ) -> dict[str, Mapping[str, Any]]:
+    """Fetch all batches through PublicClient and merge their returned dicts.
+
+    The batches are independent HTTP requests to the same endpoint, and each
+    carries 800 codes, so seven of them at 28.4s (measured on the aarch64 host,
+    2026-11-30) spend almost the whole quote-pull inside serial network waits.
+    A 180-second round has 28s of prep today; running the batches concurrently
+    takes the pull to roughly the slowest single batch.
+
+    ``workers`` is capped at the batch count and defaults to 4: the endpoint is
+    the same Tencent host the round already depends on, so the aim is to stop
+    waiting on it in turn, not to load it. A caller that wants the old serial
+    order can pass ``workers=1``.
+    """
     if batch_size <= 0:
         raise FeedError("batch size must be positive")
+    if workers <= 0:
+        raise FeedError("fetch workers must be positive")
+    offsets = list(range(0, len(symbols), batch_size))
+    if not offsets:
+        return {}
+    if client is not None and workers > 1:
+        # An injected client may carry state the caller owns (tests replace
+        # `call` with a fixture). Never drive it from several threads.
+        workers = 1
     if client is None:
         try:
             from astock_public import PublicClient  # noqa: PLC0415 - optional heavy import
@@ -340,23 +368,45 @@ def fetch_snapshots(symbols: Sequence[str], *, batch_size: int = DEFAULT_BATCH_S
         except ImportError as error:
             raise FeedError(f"public data layer unavailable: {error}") from error
         try:
-            client = PublicClient(http=SourceHttp())
+            shared = PublicClient(http=SourceHttp())
+            # Build the upstream namespace on this thread before any batch
+            # starts. The first call runs `importlib.util.find_spec` and
+            # temporarily rewrites `sys.modules`; doing that from several
+            # threads at once raised `ValueError: baostock.__spec__ is None` on
+            # the live host (measured 2026-11-30 with workers=4). After this,
+            # `function()` reads a cached namespace, which the batches only
+            # read.
+            shared.registry.load_source()
+            clients = [shared]
         except Exception as error:  # noqa: BLE001 - construction failure is feed failure
             raise FeedError(f"cannot construct PublicClient: {error}") from error
-    combined: dict[str, Mapping[str, Any]] = {}
-    for offset in range(0, len(symbols), batch_size):
-        batch = symbols[offset:offset + batch_size]
-        codes = [tencent_code(symbol) for symbol in batch]
+    else:
+        clients = [client]
+
+    def fetch_one(index: int) -> tuple[int, Any]:
+        offset = offsets[index]
+        codes = [tencent_code(symbol) for symbol in symbols[offset:offset + batch_size]]
+        active = clients[index % len(clients)]
         try:
-            result = client.call(SOURCE_NAME, codes)
+            return index, active.call(SOURCE_NAME, codes)
         except Exception as error:  # noqa: BLE001 - report the exact transport failure
             raise FeedError(
-                f"tencent_quote batch {offset // batch_size + 1} failed: "
+                f"tencent_quote batch {index + 1} failed: "
                 f"{type(error).__name__}: {error}"
             ) from error
+
+    if workers == 1 or len(offsets) == 1:
+        results = [fetch_one(index) for index in range(len(offsets))]
+    else:
+        with ThreadPoolExecutor(max_workers=min(workers, len(offsets))) as pool:
+            results = list(pool.map(fetch_one, range(len(offsets))))
+    # Merge in batch order so the combined dict's insertion order does not
+    # depend on which request happened to answer first.
+    combined: dict[str, Mapping[str, Any]] = {}
+    for index, result in sorted(results):
         if not isinstance(result, Mapping):
             raise FeedError(
-                f"tencent_quote batch {offset // batch_size + 1} returned "
+                f"tencent_quote batch {index + 1} returned "
                 f"{type(result).__name__}, expected dict"
             )
         for key, row in result.items():

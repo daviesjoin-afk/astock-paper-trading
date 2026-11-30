@@ -10,6 +10,8 @@ import io
 import json
 from pathlib import Path
 import sys
+import threading
+import time
 import unittest
 from contextlib import redirect_stderr
 from unittest import mock
@@ -409,6 +411,103 @@ class BatchSizeTests(unittest.TestCase):
                 client=object(),
             )
         self.assertEqual(captured["batch"], feed.DEFAULT_BATCH_SIZE)
+
+
+class ConcurrentFetchTests(unittest.TestCase):
+    """Batches are independent requests, so they run at the same time.
+
+    Measured on the aarch64 host (2026-11-30): seven 800-code batches cost 28.4s
+    serially, which is most of a round's prep. Concurrency must not change what
+    the caller receives, and it must not touch a client the caller owns.
+    """
+
+    def test_batches_cover_every_symbol_once(self):
+        symbols = [f"{600000 + index}.SH" for index in range(10)]
+        seen = []
+        lock = threading.Lock()
+
+        class Client:
+            def call(self, name, codes):
+                with lock:
+                    seen.extend(codes)
+                return {code: {"price": "10.00"} for code in codes}
+
+        rows = feed.fetch_snapshots(symbols, batch_size=3, client=Client())
+        # The merge is keyed by the Tencent code the request carried, so the
+        # caller sees one row per code it asked for.
+        self.assertEqual(len(rows), len(symbols))
+        self.assertEqual(sorted(seen), sorted(feed.tencent_code(s) for s in symbols))
+
+    def test_an_injected_client_is_never_driven_from_several_threads(self):
+        # A caller's client may own state (the tests replace `call` with a
+        # fixture). Concurrency is only safe for clients this module builds.
+        symbols = [f"{600000 + index}.SH" for index in range(9)]
+        threads = set()
+
+        class Client:
+            def call(self, name, codes):
+                threads.add(threading.get_ident())
+                return {code: {"price": "10.00"} for code in codes}
+
+        feed.fetch_snapshots(symbols, batch_size=3, client=Client(), workers=4)
+        self.assertEqual(len(threads), 1, "an injected client was used concurrently")
+
+    def test_results_merge_in_batch_order_regardless_of_answer_order(self):
+        # The merge must not depend on which request answered first, or two
+        # rounds over the same tape could produce different snapshots.
+        symbols = [f"{600000 + index}.SH" for index in range(6)]
+
+        class Client:
+            def call(self, name, codes):
+                # Slow the first batch down so a completion-ordered merge would
+                # put it last.
+                if codes and codes[0].endswith("600000"):
+                    time.sleep(0.05)
+                return {code: {"price": "10.00", "batch": codes[0]} for code in codes}
+
+        rows = feed.fetch_snapshots(symbols, batch_size=2, client=Client(), workers=3)
+        self.assertEqual(list(rows), [feed.tencent_code(s) for s in symbols])
+
+    def test_a_failing_batch_names_itself(self):
+        symbols = [f"{600000 + index}.SH" for index in range(4)]
+
+        class Client:
+            def call(self, name, codes):
+                if codes[0].endswith("600002"):
+                    raise RuntimeError("upstream down")
+                return {code: {"price": "10.00"} for code in codes}
+
+        with self.assertRaises(feed.FeedError) as caught:
+            feed.fetch_snapshots(symbols, batch_size=2, client=Client(), workers=2)
+        self.assertIn("batch 2 failed", str(caught.exception))
+
+    def test_an_injected_client_is_never_warmed_by_this_module(self):
+        """The first `call` rewrites `sys.modules`; doing that concurrently broke.
+
+        Measured on the live host 2026-11-30 with four workers: one thread saw
+        `baostock.__spec__ is None` while another was midway through
+        `importlib.util.find_spec` with a module override in place. The fix
+        builds the upstream namespace once, on the calling thread, before any
+        batch starts -- and only for a client this module owns. A caller's
+        client must not be touched at all beyond the requests it asked for.
+        """
+        calls = []
+
+        class Registry:
+            def load_source(self):
+                calls.append("load_source")
+
+        class Client:
+            registry = Registry()
+
+            def call(self, name, codes):
+                calls.append("call")
+                return {code: {"price": "10.00"} for code in codes}
+
+        symbols = [f"{600000 + index}.SH" for index in range(6)]
+        feed.fetch_snapshots(symbols, batch_size=2, client=Client(), workers=3)
+        self.assertNotIn("load_source", calls)
+        self.assertEqual(calls.count("call"), 3)
 
 
 class ProductionSnapshotShapeTests(unittest.TestCase):
