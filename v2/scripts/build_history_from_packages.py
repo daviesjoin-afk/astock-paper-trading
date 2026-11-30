@@ -12,7 +12,7 @@ refresher enforced (session count, coverage, no regression, atomic replace).
 """
 import argparse
 from collections import Counter
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time as wall_time, timedelta, timezone
 import json
 import os
 import sqlite3
@@ -63,10 +63,17 @@ def main() -> int:
         return calendar["coverage_start"] <= day.isoformat() <= calendar["coverage_end"] \
             and day.weekday() < 5 and day.isoformat() not in holidays
 
-    today = datetime.now(SHANGHAI).date()
-    # Only closed sessions count: today's package is not published until after
-    # the close, and a partial bar must never enter a trailing window.
-    last = datetime.strptime(args.through, "%Y-%m-%d").date() if args.through else today - timedelta(days=1)
+    now = datetime.now(SHANGHAI)
+    today = now.date()
+    # Only closed sessions count: a partial bar must never enter a trailing
+    # window. The default was "yesterday", which is right for the 00:20 timer
+    # and wrong after a same-day close -- the package for a closed session is
+    # published within hours, and on 2026-11-30 a run at 23:21 stopped at
+    # 2026-11-27 because of it. Ask the clock whether today is sealed instead.
+    CLOSE = wall_time(15, 0)
+    today_sealed = is_session(today) and now.time() >= CLOSE
+    default_last = today if today_sealed else today - timedelta(days=1)
+    last = datetime.strptime(args.through, "%Y-%m-%d").date() if args.through else default_last
     sessions = []
     cursor = last
     while len(sessions) < args.sessions and cursor.isoformat() >= calendar["coverage_start"]:
