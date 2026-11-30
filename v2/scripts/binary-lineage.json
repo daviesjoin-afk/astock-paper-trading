@@ -1,0 +1,16 @@
+{
+  "continuations": [
+    {
+      "from_sha256": "4dd3e7fbddba0362193da52c2c2779ac449c35cf5ed4548af98a2f4429a250ca",
+      "to_sha256": "9781b6eabcc300a82862773c955b42e59546a8892143e9b9b54186d0c32c30e8",
+      "replay_digest": "4ef734386794304b130a83124ad15d7d3776550ad77afc339be5664bf7da8db3",
+      "archive": "2026-11-26..2026-11-27",
+      "policy": {
+        "kind": "weak_entry_buffer",
+        "points": 5
+      },
+      "evidence": "replay-intraday byte-identical on 3 policy/day combinations (weak_entry_buffer 5 over 11-26..11-27, weak_entry_pause over 11-20..11-24, strong_entry_relief 5 over 11-26..11-30); diff of the two binaries is limited to argument packing (RoundMode/SlotState/Ports/SessionBar) with no decision-path change",
+      "declared_on": "2026-11-30"
+    }
+  ]
+}

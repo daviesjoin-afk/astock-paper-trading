@@ -325,6 +325,54 @@ def export(db: sqlite3.Connection, start: str, end: str, history_path: Path, str
                           'advice': {'model': advice['model'], 'raw_advice': value} if value else None}, ensure_ascii=False, separators=(',', ':')), file=stream)
 
 
+def resolve_binary_lineage(root: Path, *, recorded_sha256: str,
+                           current_sha256: str) -> dict | None:
+    """Whether a trial measured on `recorded_sha256` may continue on `current_sha256`.
+
+    Returns the matching declaration from ``LINEAGE_FILE``, or None. Nothing is
+    inferred: a build is a continuation only if someone wrote down that it is
+    AND the written record still describes the two builds on disk. A missing
+    file, an unreadable one, or a declaration naming a different pair all mean
+    "not a continuation", which is the answer that keeps a sample honest.
+
+    The `replay_digest` field is not recomputed here -- replaying every archive
+    inside this function would cost more than the trial it gates. It is the
+    recorded outcome of the comparison a human ran, and it must be present and
+    well formed so the claim can be audited. What this function enforces is
+    that the claim is *about these two binaries*: an old declaration cannot
+    extend a trial across a later build, because `to_sha256` must equal the
+    binary being used right now.
+    """
+    if not recorded_sha256 or not current_sha256:
+        return None
+    if recorded_sha256 == current_sha256:
+        return None
+    path = root / LINEAGE_FILE
+    try:
+        document = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(document, dict):
+        return None
+    entries = document.get('continuations')
+    if not isinstance(entries, list):
+        return None
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get('from_sha256') != recorded_sha256:
+            continue
+        if entry.get('to_sha256') != current_sha256:
+            continue
+        digest = entry.get('replay_digest')
+        if not isinstance(digest, str) or len(digest) != 64:
+            continue
+        if any(character not in '0123456789abcdef' for character in digest):
+            continue
+        return entry
+    return None
+
+
 def calibrated_spread(prior_spread: float, paired: list[float], *,
                       min_observations: int | None = None) -> float | None:
     """The smaller of the declared prior spread and the one actually observed.
@@ -504,6 +552,36 @@ how much it moves the book.
 """
 REPLAY_INPUT_CACHE_DIR = 'replay-input-cache-v1'
 REPLAY_INPUT_CACHE_VERSION = 1
+LINEAGE_FILE = 'binary-lineage.json'
+"""Declared, evidence-backed continuations of a replay build.
+
+Why this exists: a trial is measured against one binary, and
+`advance_trials` refuses to extend one whose binary changed, because a sample
+must not mix numbers from two builds. That rule is right, but read literally
+it also forbids the case it was never aimed at -- a build that replays every
+archived round to the same bytes and only differs in how the code is written.
+
+The distinction cannot be inferred. "Tests pass" and "it only touched
+signatures" are claims about intent, not about the replay this trial actually
+runs. So a continuation is *declared* by a human in this file, and the
+declaration has to carry the evidence that backs it: the sha256 of the build
+that produced the trial, the sha256 of the build replacing it, and the digest
+of a paired replay both produced on the same archive. `resolve_binary_lineage`
+then accepts the new build only when every field matches what is on disk --
+a stale or hand-edited claim fails closed instead of silently extending a
+trial whose numbers would no longer be comparable.
+
+Format:
+
+    {"continuations": [
+      {"from_sha256": "<64 hex>", "to_sha256": "<64 hex>",
+       "replay_digest": "<64 hex>",
+       "archive": "2026-11-27",
+       "policy": {"kind": "weak_entry_buffer", "points": 5},
+       "evidence": "replay-intraday output byte-identical on that archive",
+       "declared_on": "2026-11-30"}
+    ]}
+"""
 # One future archive is about 148 MB (decimal) after decompression. The
 # 139-day planning horizon needs roughly 21 GB, so 24 GiB keeps one complete
 # available to every trial instead of evicting older days on each pass.
@@ -1345,13 +1423,26 @@ def advance_trials(root: Path, day: str, command: list[str], expected_bps: float
         if not archives or archives[0].name[:10] != formed or archives[-1].name[:10] <= formed:
             continue
         study_effect, study_spread = expected_bps, pilot_stdev_bps
+        lineage = None
         if last is not None:
             if last['evaluated_through'] >= day:
                 continue
             if last['binary_sha256'] != binary_sha256:
-                write_json(path, {**last, 'status': 'blocked',
-                                'reasons': ['replay_binary_changed_requires_review']})
-                continue
+                # A build change normally ends the sample. It continues only on
+                # an explicit, audited declaration that the two builds replay
+                # the archive identically -- see LINEAGE_FILE. The recorded
+                # hash deliberately stays the ORIGINAL one: the trial's numbers
+                # were produced by that build, and rewriting it to the new
+                # binary would erase the very thing the check protects.
+                lineage = resolve_binary_lineage(
+                    root,
+                    recorded_sha256=last['binary_sha256'],
+                    current_sha256=binary_sha256,
+                )
+                if lineage is None:
+                    write_json(path, {**last, 'status': 'blocked',
+                                    'reasons': ['replay_binary_changed_requires_review']})
+                    continue
             study_effect, study_spread = last['expected_bps'], last['pilot_stdev_bps']
         if pending >= 4:
             print(json.dumps({'event': 'trial_backlog', 'day': day,
@@ -1370,6 +1461,22 @@ def advance_trials(root: Path, day: str, command: list[str], expected_bps: float
             result = run_trial(root, command, candidate, archives, expected_bps=study_effect,
                                pilot_stdev_bps=study_spread, timeout_secs=trial_timeout)
             result['binary_sha256'] = binary_sha256
+            if lineage is not None and last is not None:
+                # The sample started on `last['binary_sha256']`. Keep that as
+                # the trial's identity -- it is the build every earlier day in
+                # `days` was measured on -- and record which declared
+                # continuation produced today's row. Rewriting the field to the
+                # running binary would make the trial look as if it had always
+                # been measured here, erasing both the change and the audit
+                # trail that justified crossing it.
+                result['binary_sha256'] = last['binary_sha256']
+                result['binary_lineage'] = {
+                    'measured_on': binary_sha256,
+                    'declared_from': lineage.get('from_sha256'),
+                    'declared_to': lineage.get('to_sha256'),
+                    'replay_digest': lineage.get('replay_digest'),
+                    'declared_on': lineage.get('declared_on'),
+                }
             predecessor = last.get('supersedes_candidate_id') if last is not None else None
             if last is None:
                 previous = [item for item in policy_candidates

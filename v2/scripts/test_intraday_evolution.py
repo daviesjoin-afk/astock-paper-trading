@@ -192,6 +192,83 @@ class OpportunityObservationTests(unittest.TestCase):
         self.assertEqual(self.observations()['buckets'], {})
 
 
+class BinaryLineageTests(unittest.TestCase):
+    """A build change normally ends a trial's sample. A declared continuation
+    is the one exception, and every rejection path is pinned here.
+
+    The rule being relaxed is not cosmetic: a trial's `days` are paired
+    replays, and mixing rows produced by two different binaries would let the
+    statistic compare builds instead of policies. The relaxation is therefore
+    narrow on purpose -- it accepts a claim only when the claim names both of
+    the binaries actually present.
+    """
+
+    def setUp(self):
+        self._dir = TemporaryDirectory()
+        self.root = Path(self._dir.name)
+        self.old = 'a' * 64
+        self.new = 'b' * 64
+        self.digest = 'c' * 64
+
+    def tearDown(self):
+        self._dir.cleanup()
+
+    def write(self, **overrides):
+        entry = {'from_sha256': self.old, 'to_sha256': self.new,
+                 'replay_digest': self.digest, 'archive': '2026-11-27',
+                 'policy': {'kind': 'weak_entry_buffer', 'points': 5},
+                 'declared_on': '2026-11-30'}
+        entry.update(overrides)
+        (self.root / evolution.LINEAGE_FILE).write_text(
+            json.dumps({'continuations': [entry]}), encoding='utf-8')
+        return entry
+
+    def test_a_matching_declaration_is_returned(self):
+        self.write()
+        found = evolution.resolve_binary_lineage(
+            self.root, recorded_sha256=self.old, current_sha256=self.new)
+        self.assertIsNotNone(found)
+        self.assertEqual(found['replay_digest'], self.digest)
+
+    def test_no_declaration_file_means_no_continuation(self):
+        self.assertIsNone(evolution.resolve_binary_lineage(
+            self.root, recorded_sha256=self.old, current_sha256=self.new))
+
+    def test_a_malformed_file_fails_closed(self):
+        (self.root / evolution.LINEAGE_FILE).write_text('{not json', encoding='utf-8')
+        self.assertIsNone(evolution.resolve_binary_lineage(
+            self.root, recorded_sha256=self.old, current_sha256=self.new))
+        (self.root / evolution.LINEAGE_FILE).write_text('[]', encoding='utf-8')
+        self.assertIsNone(evolution.resolve_binary_lineage(
+            self.root, recorded_sha256=self.old, current_sha256=self.new))
+
+    def test_a_declaration_for_a_different_pair_does_not_apply(self):
+        # The record names a build this host is not running. Accepting it would
+        # extend a trial across a build nobody compared.
+        self.write(to_sha256='d' * 64)
+        self.assertIsNone(evolution.resolve_binary_lineage(
+            self.root, recorded_sha256=self.old, current_sha256=self.new))
+        self.write()
+        self.assertIsNone(evolution.resolve_binary_lineage(
+            self.root, recorded_sha256='e' * 64, current_sha256=self.new))
+
+    def test_a_declaration_without_a_replay_digest_is_ignored(self):
+        # The digest is what makes the claim auditable. Without it the entry is
+        # an assertion, and an assertion is exactly what this gate refuses.
+        for broken in (None, '', 'short', 'z' * 64, 12345):
+            with self.subTest(replay_digest=broken):
+                self.write(replay_digest=broken)
+                self.assertIsNone(evolution.resolve_binary_lineage(
+                    self.root, recorded_sha256=self.old, current_sha256=self.new))
+
+    def test_an_unchanged_binary_needs_no_declaration(self):
+        # Same build: no lineage question is asked at all, so this must not
+        # report a continuation just because some entry happens to parse.
+        self.write()
+        self.assertIsNone(evolution.resolve_binary_lineage(
+            self.root, recorded_sha256=self.old, current_sha256=self.old))
+
+
 class CloseReviewTests(unittest.TestCase):
     def test_t_plus_one_attribution_separates_same_symbol_reentry(self):
         previous = {'equity_cents': 20000, 'positions': [
