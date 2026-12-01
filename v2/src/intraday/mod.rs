@@ -31,6 +31,13 @@ pub use store::{
 /// snapshot's limits; the fallback is only a bounded arithmetic guard.
 pub const BPS: i64 = 10_000;
 pub const LOT_SIZE: i64 = 100;
+
+/// Trailing-stop activation, in basis points of gain over average cost. See
+/// `Slot::trailing_bps` for the measured table behind the value.
+pub const TRAILING_ACTIVATION_BPS: i64 = 800;
+/// Share of the peak gain a trailing stop surrenders before it fires, in bps
+/// of that gain (6 000 = 60%). See `Slot::trailing_bps`.
+pub const TRAILING_GIVEUP_BPS: i64 = 6_000;
 pub const MIN_INITIAL_CASH_CENTS: i64 = 10_000;
 pub const MAX_INITIAL_CASH_CENTS: i64 = 100_000_000_000;
 pub const MIN_COMMISSION_CENTS: i64 = 500;
@@ -103,6 +110,26 @@ impl Slot {
             Self::Steady => (-1_200, 2_000),
             Self::Aggressive => (-700, 1_500),
         }
+    }
+
+    /// Trailing-stop activation and give-up, in basis points of entry cost.
+    ///
+    /// Once a holding has gained at least `TRAILING_ACTIVATION_BPS`, its peak
+    /// price is tracked; when the price falls back below
+    /// `entry + (peak - entry) × (10 000 − TRAILING_GIVEUP_BPS) / 10 000`, the
+    /// position exits regardless of its score. The two numbers together are a
+    /// measured response to the ledger's real failure mode: 2026-11-16..12-01
+    /// closed 14 lots at `stop_or_take_profit` for -6,901.66 because gains of
+    /// +10%..+27% were handed back all the way to the hard stop.
+    ///
+    /// 800/6 000 (activate at +8%, give up 60% of the peak gain) replayed over
+    /// those same 100 closed lots at +1,576.50: five deep give-backs avoided
+    /// (+531/+873/+214/+275/+69) against two earlier exits that cost profit
+    /// (-155/-240). The *widest* surviving parameter pair was chosen on
+    /// purpose -- the grid's best raw number sat on a 10-lot sample, and the
+    /// pair below keeps the same sign with the least in-sample tuning.
+    pub fn trailing_bps(self) -> (i64, i64) {
+        (TRAILING_ACTIVATION_BPS, TRAILING_GIVEUP_BPS)
     }
 
     /// Distinct symbols one slot may hold. Five leaves room for the idle cash
@@ -353,6 +380,13 @@ pub struct Position {
     pub sellable_quantity: i64,
     pub avg_cost_cents: i64,
     pub updated_at: String,
+    /// Highest traded price observed for this holding since it was opened, in
+    /// cents. None for a holding that has not yet been marked. The trailing
+    /// stop (`Slot::trailing_bps`) fires off this peak, so it must only ever
+    /// move up while the position lives and reset when the position closes;
+    /// a re-opened symbol starts a fresh peak.
+    #[serde(default)]
+    pub peak_price_cents: Option<i64>,
     /// Latest traded price from the most recent stored snapshot for this symbol.
     /// Absent when no snapshot exists; never filled from avg_cost or a bar.
     #[serde(default)]
@@ -412,6 +446,10 @@ pub fn apply_buy(
             sellable_quantity: 0,
             avg_cost_cents: price_cents,
             updated_at: at.to_string(),
+            // The trailing-stop peak starts at the entry fill itself: the first
+            // mark a fresh holding gets is its own cost, so a same-day spike
+            // from the entry price is already tracked.
+            peak_price_cents: Some(price_cents),
             // Derived at read time from quote_snapshot; the durable book never
             // stores a mark that could go stale.
             last_price_cents: None,

@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{BPS, IntradayResult, Quote, Slot, SlotBook};
+use super::{BPS, IntradayResult, Quote, Slot, SlotBook, TRAILING_ACTIVATION_BPS, TRAILING_GIVEUP_BPS};
 
 pub const MIN_AI_CONFIDENCE: i64 = 50;
 pub const MAX_AI_BIAS: i64 = 20;
@@ -967,6 +967,25 @@ pub(super) fn score_candidates_for_research(
                     if pnl_bps <= stop_loss || pnl_bps >= take_profit {
                         sell = true;
                         notes.push("stop_or_take_profit".into());
+                    }
+                    // Trailing stop: give back a measured share of the peak gain
+                    // and the holding exits regardless of its score. The peak is
+                    // updated by the caller after the round commits; here it is
+                    // only read. `None` (a holding never yet marked, e.g. right
+                    // after a migration) means "start from the current price" --
+                    // the same state a fresh buy begins in.
+                    let peak = position.peak_price_cents.unwrap_or(quote.price_cents);
+                    let peak_gain = peak.saturating_sub(position.avg_cost_cents);
+                    if peak_gain > 0
+                        && (peak - position.avg_cost_cents) * BPS / position.avg_cost_cents
+                            >= TRAILING_ACTIVATION_BPS
+                    {
+                        let floor = position.avg_cost_cents
+                            + peak_gain * (BPS - TRAILING_GIVEUP_BPS) / BPS;
+                        if quote.price_cents <= floor && pnl_bps > 0 {
+                            sell = true;
+                            notes.push("trailing_stop".into());
+                        }
                     }
                 }
                 if sell {

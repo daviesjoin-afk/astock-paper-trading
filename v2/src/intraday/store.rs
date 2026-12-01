@@ -63,7 +63,9 @@ impl std::error::Error for IntradayError {}
 
 pub type IntradayResult<T> = Result<T, IntradayError>;
 
-const INTRADAY_SCHEMA_VERSION: i64 = 1;
+/// Version 2 adds `position.peak_price_cents` for the trailing stop. The
+/// migration is additive (nullable column) and re-runnable; see `migrate`.
+const INTRADAY_SCHEMA_VERSION: i64 = 2;
 
 /// One fresh account, two slot books and the current equity view.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -482,6 +484,7 @@ impl IntradayStore {
                 sellable_quantity INTEGER NOT NULL CHECK(sellable_quantity >= 0),
                 avg_cost_cents INTEGER NOT NULL,
                 updated_at TEXT NOT NULL,
+                peak_price_cents INTEGER,
                 PRIMARY KEY(slot, symbol),
                 CHECK(sellable_quantity <= quantity)
             );
@@ -612,6 +615,26 @@ impl IntradayStore {
             self.conn
                 .execute_batch("ALTER TABLE quote_snapshot ADD COLUMN name TEXT;")?;
         }
+        // Schema 2: the trailing stop needs a per-holding peak price. The
+        // column is nullable so the migration is additive; a database that has
+        // never been marked (or a holding created by an older binary) carries
+        // NULL and the round loop treats that as "peak = latest price", which
+        // is the same state a fresh buy starts in. Backfilling from the newest
+        // snapshot would silently invent a peak from a *later* price than the
+        // entry -- backwards-looking but wrong -- so existing holdings start
+        // flat and pick up their real peak from the first live round.
+        let has_position_peak: bool = {
+            let mut statement = self.conn.prepare("PRAGMA table_info(position)")?;
+            let columns = statement
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            columns.iter().any(|column| column == "peak_price_cents")
+        };
+        if !has_position_peak {
+            self.conn.execute_batch(
+                "ALTER TABLE position ADD COLUMN peak_price_cents INTEGER;",
+            )?;
+        }
         let rows: i64 = self.conn.query_row(
             "SELECT count(*) FROM intraday_schema",
             [],
@@ -630,10 +653,18 @@ impl IntradayStore {
                 [],
                 |row| row.get(0),
             )?;
-            if version != INTRADAY_SCHEMA_VERSION {
+            if version > INTRADAY_SCHEMA_VERSION {
                 return Err(IntradayError::Integrity(format!(
                     "unsupported_intraday_schema:{version}"
                 )));
+            }
+            if version < INTRADAY_SCHEMA_VERSION {
+                self.conn.execute(
+                    "UPDATE intraday_schema SET version=?",
+                    params![INTRADAY_SCHEMA_VERSION],
+                )?;
+                self.conn
+                    .pragma_update(None, "user_version", INTRADAY_SCHEMA_VERSION)?;
             }
         }
         Ok(())
@@ -2034,6 +2065,22 @@ fn run_round_tx(
             }).collect(),
         });
     }
+    // Advance the trailing-stop peak for every surviving holding right before
+    // the post-trade books are persisted. `marks` carries the newest live price
+    // per symbol (quote first, last-known mark for the ones without a quote
+    // this round); the peak only ever moves up, a sold holding is already out
+    // of the book, and a re-opened one starts a fresh peak at its entry fill.
+    for book in books.iter_mut() {
+        for position in book.positions.iter_mut() {
+            if let Some(mark) = marks.get(&position.symbol) {
+                let peak = position
+                    .peak_price_cents
+                    .unwrap_or(*mark)
+                    .max(*mark);
+                position.peak_price_cents = Some(peak);
+            }
+        }
+    }
     write_books(transaction, books, created_at)?;
 
     let (equity_cents, steady_equity, aggressive_equity) =
@@ -2409,6 +2456,8 @@ fn execute_signals(
         )?;
         let reason = if signal.note.contains("stop_or_take_profit") {
             "stop_or_take_profit"
+        } else if signal.note.contains("trailing_stop") {
+            "trailing_stop"
         } else if signal.note.contains("ai_force_sell") {
             "ai_force_sell"
         } else {
@@ -2792,14 +2841,15 @@ fn write_books(
             }
             transaction.execute(
                 "INSERT INTO position(slot, symbol, quantity, sellable_quantity, \
-                 avg_cost_cents, updated_at) VALUES(?,?,?,?,?,?)",
+                 avg_cost_cents, updated_at, peak_price_cents) VALUES(?,?,?,?,?,?,?)",
                 params![
                     position.slot.as_str(),
                     position.symbol,
                     position.quantity,
                     position.sellable_quantity,
                     position.avg_cost_cents,
-                    position.updated_at
+                    position.updated_at,
+                    position.peak_price_cents,
                 ],
             )?;
         }
@@ -2861,8 +2911,8 @@ fn read_books(conn: &impl ConnLike) -> IntradayResult<[SlotBook; 2]> {
             .ok_or_else(|| IntradayError::Integrity("missing_slot_book".into()))?;
     }
     let mut statement = conn.prepare(
-        "SELECT slot, symbol, quantity, sellable_quantity, avg_cost_cents, updated_at \
-         FROM position ORDER BY symbol",
+        "SELECT slot, symbol, quantity, sellable_quantity, avg_cost_cents, updated_at, \
+         peak_price_cents FROM position ORDER BY symbol",
     )?;
     let rows = statement.query_map([], |row| {
         let slot: String = row.get(0)?;
@@ -2874,6 +2924,7 @@ fn read_books(conn: &impl ConnLike) -> IntradayResult<[SlotBook; 2]> {
             sellable_quantity: row.get(3)?,
             avg_cost_cents: row.get(4)?,
             updated_at: row.get(5)?,
+            peak_price_cents: row.get(6)?,
             // Read models are decorated by account_view_from; the durable
             // position table has no columns for these derived marks.
             last_price_cents: None,

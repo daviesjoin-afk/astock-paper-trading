@@ -1181,9 +1181,11 @@ fn derived_marks_are_never_written_into_the_position_table() {
         assert!(!columns.iter().any(|column| column == derived),
                 "{derived} must stay out of the durable book: {columns:?}");
     }
+    // peak_price_cents IS durable (schema 2): the trailing stop needs the
+    // highest-ever price to survive a restart, unlike the read-model marks.
     assert_eq!(columns, vec![
         "slot", "symbol", "quantity", "sellable_quantity",
-        "avg_cost_cents", "updated_at",
+        "avg_cost_cents", "updated_at", "peak_price_cents",
     ]);
     // Raw rows carry only durable facts: the newer 1_300 mark is nowhere in
     // the position table even though the read model shows it.
@@ -2598,4 +2600,97 @@ fn the_chase_gates_do_not_trap_or_stop_selling_a_holding() {
     );
 }
 
+
+
+// --- trailing stop ----------------------------------------------------------
+//
+// A holding that has gained at least +8% must give back at most 60% of the
+// peak gain before the book exits it, whatever its score says. Parameters and
+// the replay table they came from live on `Slot::trailing_bps`.
+
+fn trail_quote(symbol: &str, price: i64, prev: i64, peak_hint: i64) -> Quote {
+    let mut q = quote(symbol, price, prev);
+    q.open_cents = Some(prev);
+    q.high_cents = Some(price.max(peak_hint));
+    q.low_cents = Some(price.min(prev) - 5);
+    q.trailing_closes = vec![960, 970, 980, 990, 995];
+    q
+}
+
+/// A +10% run that then falls back to +3% of cost exits on the trailing stop
+/// even though the score is fine: the give-back condition is price-based.
+#[test]
+fn a_trailing_stop_exits_after_the_peak_give_back() {
+    let mut db = store();
+    // Session 1: buy at 1000.
+    let opened = buy(&mut db, "trail-open", "2026-11-24", "600000.SH");
+    assert!(!opened.is_empty());
+    // Session 2: the price runs to 1110. Over the 1020 entry that is +8.8%,
+    // past the 8% activation, so the peak forms and is tracked.
+    let run_up = trail_quote("600000.SH", 1_110, 1_000, 1_110);
+    let _ = db
+        .run_round(&request("trail-peak", "2026-11-25T10:30:00+08:00", vec![run_up]))
+        .expect("peak round");
+    // Session 3: falls back to 1040. The give-up floor is entry + 40% of the
+    // peak gain = 1020 + 36 = 1056; 1040 is below it, so the holding exits.
+    let fade = trail_quote("600000.SH", 1_040, 1_110, 1_110);
+    let outcome = db
+        .run_round(&request("trail-exit", "2026-11-26T10:30:00+08:00", vec![fade]))
+        .expect("exit round");
+    assert!(
+        outcome.trades.iter().any(|t| t.side == "sell"
+            && t.reason == "trailing_stop"),
+        "expected a trailing_stop sell, got {:?}",
+        outcome.trades.iter().map(|t| (t.side.clone(), t.reason.clone())).collect::<Vec<_>>()
+    );
+}
+
+/// A pullback that stays inside the give-up band keeps the holding: the peak
+/// is protected, not the whole gain.
+#[test]
+fn a_trailing_stop_does_not_fire_inside_the_give_up_band() {
+    let mut db = store();
+    let opened = buy(&mut db, "trail2-open", "2026-11-24", "600000.SH");
+    assert!(!opened.is_empty());
+    // Peak at 1110: past the 8% activation over the 1020 entry.
+    let run_up = trail_quote("600000.SH", 1_110, 1_000, 1_110);
+    let _ = db
+        .run_round(&request("trail2-peak", "2026-11-25T10:30:00+08:00", vec![run_up]))
+        .expect("peak round");
+    // Falls back to 1070: above the 1056 floor, the holding survives.
+    let mild = trail_quote("600000.SH", 1_070, 1_110, 1_110);
+    let outcome = db
+        .run_round(&request("trail2-hold", "2026-11-26T10:30:00+08:00", vec![mild]))
+        .expect("hold round");
+    assert!(
+        outcome.trades.iter().all(|t| t.side != "sell" || t.reason != "trailing_stop"),
+        "a pullback inside the band must not exit, got {:?}",
+        outcome.trades.iter().map(|t| (t.side.clone(), t.reason.clone())).collect::<Vec<_>>()
+    );
+}
+
+/// The peak never moves down, and a fresh buy starts tracking from its own
+/// fill -- a holding that never gains +8% can never be trailing-stopped.
+#[test]
+fn the_trailing_stop_never_fires_below_the_activation_gain() {
+    let mut db = store();
+    let opened = buy(&mut db, "trail3-open", "2026-11-24", "600000.SH");
+    assert!(!opened.is_empty());
+    // Wobbles between -3% and +2% of cost forever: never activates.
+    for (i, px) in [970i64, 1_020, 980, 1_010].into_iter().enumerate() {
+        let q = trail_quote("600000.SH", px, 1_000, px);
+        let outcome = db
+            .run_round(&request(
+                &format!("trail3-wobble-{i}"),
+                &format!("2026-11-2{}T10:30:00+08:00", 5 + i),
+                vec![q],
+            ))
+            .expect("wobble round");
+        assert!(
+            outcome.trades.iter().all(|t| t.reason != "trailing_stop"),
+            "no trailing stop below activation, got {:?}",
+            outcome.trades.iter().map(|t| (t.side.clone(), t.reason.clone())).collect::<Vec<_>>()
+        );
+    }
+}
 

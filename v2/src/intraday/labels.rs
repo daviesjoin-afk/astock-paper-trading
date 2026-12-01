@@ -102,6 +102,7 @@ pub fn trade_reason_label(reason: &str) -> String {
     match reason {
         "score_entry" => "评分达标买入",
         "stop_or_take_profit" => "止损或止盈卖出",
+        "trailing_stop" => "移动止损（回吐峰值收益超 60%）",
         "score_exit" => "评分转弱卖出",
         "ai_force_sell" => "AI 要求卖出",
         "ai_force_buy" => "AI 建议买入",
@@ -211,6 +212,7 @@ mod tests {
         for (reason, expected) in [
             ("score_entry", "评分达标买入"),
             ("stop_or_take_profit", "止损或止盈卖出"),
+            ("trailing_stop", "移动止损（回吐峰值收益超 60%）"),
             ("score_exit", "评分转弱卖出"),
             ("ai_force_sell", "AI 要求卖出"),
             ("ai_force_buy", "AI 建议买入"),
