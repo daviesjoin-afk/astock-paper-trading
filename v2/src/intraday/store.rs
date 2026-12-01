@@ -454,9 +454,14 @@ impl IntradayStore {
         let legacy: i64 = self
             .conn
             .pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if legacy != 0 && legacy != INTRADAY_SCHEMA_VERSION {
+        // A file from an OLDER schema is exactly what migrations exist for: the
+        // additive steps below bring it up in place. The 2026-12-01 deploy
+        // refused a live schema-1 file here and crash-looped the kernel until
+        // manual rollback -- the guard must only stop NEWER files, which this
+        // binary cannot interpret (the same rule open_read_only applies).
+        if legacy > INTRADAY_SCHEMA_VERSION {
             return Err(IntradayError::Integrity(format!(
-                "unsupported_intraday_schema:{legacy}; use a fresh database"
+                "unsupported_intraday_schema:{legacy}; use a matching binary"
             )));
         }
         // A legacy daily database has differently shaped tables with some of
