@@ -2694,3 +2694,49 @@ fn the_trailing_stop_never_fires_below_the_activation_gain() {
     }
 }
 
+
+/// The 2026-12-01 deploy broke on exactly this: the schema-2 reader refused
+/// the schema-1 live database and the kernel crash-looped until rollback. A
+/// reader must accept anything up to its own version -- migrations are
+/// additive -- and only refuse newer files it cannot interpret.
+#[test]
+fn a_read_only_reader_accepts_an_older_schema_and_refuses_a_newer_one() {
+    let dir = std::env::temp_dir().join(format!("astock-schema-mix-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mixed.sqlite3");
+    let _ = std::fs::remove_file(&path);
+    {
+        // A schema-1 database: hand-built, exactly what a pre-trailing-stop
+        // writer leaves behind.
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version=1;
+             CREATE TABLE intraday_schema(version INTEGER NOT NULL);
+             INSERT INTO intraday_schema(version) VALUES(1);
+             CREATE TABLE position(
+                 slot TEXT NOT NULL, symbol TEXT NOT NULL,
+                 quantity INTEGER NOT NULL CHECK(quantity >= 0),
+                 sellable_quantity INTEGER NOT NULL CHECK(sellable_quantity >= 0),
+                 avg_cost_cents INTEGER NOT NULL, updated_at TEXT NOT NULL,
+                 PRIMARY KEY(slot, symbol));",
+        )
+        .unwrap();
+    }
+    let reader = IntradayStore::open_read_only(&path)
+        .expect("a schema-1 file is readable by a schema-2 reader");
+    assert!(reader.conn.query_row("SELECT 1", [], |row| row.get::<_, i64>(0)).is_ok());
+    drop(reader);
+
+    // A file from the future is still refused.
+    let future = dir.join("future.sqlite3");
+    {
+        let conn = rusqlite::Connection::open(&future).unwrap();
+        conn.execute_batch("PRAGMA user_version=99;").unwrap();
+    }
+    let error = match IntradayStore::open_read_only(&future) {
+        Err(error) => error,
+        Ok(_) => panic!("a schema-99 file must be refused"),
+    };
+    assert!(format!("{error:?}").contains("unsupported_intraday_schema:99"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

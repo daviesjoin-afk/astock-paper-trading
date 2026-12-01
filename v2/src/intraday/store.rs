@@ -430,10 +430,19 @@ impl IntradayStore {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         let store = Self { conn };
+        // A read-only connection cannot run `migrate()`, so it accepts both the
+        // current version and anything older: migrations so far are additive
+        // (nullable columns, e.g. the schema-2 peak_price_cents), and old
+        // queries keep working over them. What it must never accept is a
+        // database from a NEWER schema -- reading that risks silently
+        // misinterpreting rows this reader was never built for. Accepting
+        // older versions is also what keeps the rollback window open: a reader
+        // built for schema 1 still serves the console while a schema-2 writer
+        // owns the file.
         let version: i64 = store
             .conn
             .pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version != INTRADAY_SCHEMA_VERSION {
+        if version > INTRADAY_SCHEMA_VERSION {
             return Err(IntradayError::Integrity(format!(
                 "unsupported_intraday_schema:{version}"
             )));
