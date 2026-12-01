@@ -138,6 +138,8 @@ pub fn blocked_label(blocked_reason: Option<&str>) -> String {
         Some("fee_exceeds_notional") => "手续费超过金额",
         Some("morning_cooldown_guard") => "早盘开盘冷静期（09:30-09:41 防冲高诱多）",
         Some("bull_trap_divergence") => "主力诱多形态拦截（破均价线/冲高长上影回落）",
+        Some("entry_chase_gain") => "追高拦截（当日已涨超 4%）",
+        Some("entry_chase_limit") => "追高拦截（距涨停不足 5%）",
         Some(other) => other,
     }
     .to_string()

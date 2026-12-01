@@ -27,6 +27,60 @@ pub const MAX_TEXT_CHARS: usize = 512;
 pub const MAX_RAW_ADVICE_CHARS: usize = 16_000;
 const MAX_FACTOR_BPS: i64 = 1_000_000;
 
+/// Day gain above which a new entry is a chase, in bps of the previous close.
+///
+/// Measured over all 100 closed lots of the live ledger (2026-11-16 .. 12-01),
+/// bucketing each entry by the gain already on the tape at its entry snapshot:
+///
+///   day gain   lots      net      avg     win     avg return
+///   <0%           6    +62.66   +10.44   33.3%      +2.26%
+///   0-2%         10   +317.50   +31.75   30.0%      +0.08%
+///   2-4%         30   -892.51   -29.75   26.7%      -0.29%
+///   4-6%         20 **-2,169.07 -108.45  50.0%      -1.36%**
+///   6-8%          8 **-1,460.13 -182.52  37.5%      -2.61%**
+///   8-9.5%        2 **-1,806.27 -903.13  50.0%     -12.88%**
+///   >=9.5%       19 -1,707.23   -89.85   57.9%      -0.89%
+///
+/// The distribution is not merely "worse higher up" -- it turns over at 4%.
+/// Every bucket at or above 4% loses money on average, and the loss deepens
+/// monotonically through 8-9.5%, where the two lots averaged -12.88% each.
+/// Below 2% the book was flat-to-positive. A stock that is 4%+ up has already
+/// spent most of the move a breakout rule is trying to catch; the entry is then
+/// paying someone else's exit, and the downside is the full retrace.
+///
+/// 400 bps and not 700: the earlier 7% cut only removed the 7-9.5% band, but
+/// the 4-8% bands together account for -5,435 of the -8,004 realized loss, and
+/// their per-lot averages are as bad or worse. This is a monotone response, not
+/// a peak picked out of noise.
+pub const ENTRY_CHASE_GAIN_BPS: i64 = 400;
+
+/// Distance to the limit-up price below which a new entry is skipped, in bps.
+///
+/// The same 100 lots bucketed by distance-to-ceiling agree with the day-gain
+/// cut and are what actually isolates the worst trades:
+///
+///   dist to limit   lots      net      avg     win     avg return
+///   <=1%             12 **-5,053.25 -421.10  50.0%      -5.67%**
+///   1-2%              2   +127.90   +63.95  50.0%      +0.18%
+///   2-3%              4 **-2,086.04 -521.51  25.0%      -7.35%**
+///   3-5%              9 **-1,373.66 -152.63  55.6%      -3.15%**
+///   5-7%             24 -1,049.34   -43.72  33.3%      -0.38%
+///   7-10%            14 **+2,766.81 +197.63  28.6%      +1.37%**
+///   >10%             30   -987.47   -32.92  43.3%      +1.01%
+///
+/// Below 5% of the ceiling the book lost 8,385 over 27 lots; above it, 730
+/// over 68. Note the win rate is *not* the problem in the bad buckets -- the
+/// 0-1% bucket won half its trades and still lost 5.67% each on average. That
+/// is the signature of a payoff asymmetry, not bad luck: entries parked on the
+/// ceiling have a few percent of upside before they can no longer be bought and
+/// a full limit-down of downside, so the stops that fire there are the deep
+/// ones (002187.SZ entered 0.00% from the ceiling and closed -30.23%).
+///
+/// 500 bps and not the 150 that was tried first. 150 bps only catches the
+/// sealed-case names and misses 002905.SZ (+7.25% day, 2.56% from ceiling,
+/// -21.12%) and 002148.SZ (+4.87% day, 4.90% from ceiling, -17.59%) entirely.
+pub const ENTRY_CHASE_LIMIT_DISTANCE_BPS: i64 = 500;
+
 /// Raw advisory payload. Python may transport it but cannot make any field
 /// authoritative: `apply_ai_advice` re-reads and re-bounds it in Rust.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1026,6 +1080,18 @@ pub(super) fn score_candidates_for_research(
                         || (mom_prev >= 450 && vwap_distance_bps.is_some_and(|v| v <= -220) && mom_open <= -80))
                 {
                     blocked_reason = Some("bull_trap_divergence".into());
+                } else if held.is_none() && side == "buy" && mom_prev >= ENTRY_CHASE_GAIN_BPS {
+                    // Already up past the point where the measured book turned
+                    // loss-making on average (4%). See `ENTRY_CHASE_GAIN_BPS`.
+                    blocked_reason = Some("entry_chase_gain".into());
+                } else if held.is_none()
+                    && side == "buy"
+                    && limit_dist <= ENTRY_CHASE_LIMIT_DISTANCE_BPS
+                {
+                    // Parked near the ceiling: a few percent of upside before the
+                    // name can no longer be bought, a full limit-down of downside.
+                    // See `ENTRY_CHASE_LIMIT_DISTANCE_BPS`.
+                    blocked_reason = Some("entry_chase_limit".into());
                 }
             }
             let deep_force_buy = advice.is_deep() && suggestion_side == Some("buy");

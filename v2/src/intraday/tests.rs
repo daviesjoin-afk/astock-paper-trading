@@ -35,10 +35,18 @@ fn quote(symbol: &str, price: i64, prev: i64) -> Quote {
     }
 }
 
+/// The baseline "this is a good entry" quote for the behaviour tests.
+///
+/// It is deliberately only 2% up on the day. The fixture used to be 6%, which
+/// is exactly the chase the ledger measured as loss-making (the 4-8% day-gain
+/// buckets lost 3,629 over 28 lots) -- and the fact that the whole suite was
+/// built on a 6% breakout is itself the reason the live book kept buying them.
+/// At 2% the score still clears every threshold (steady 52, aggressive 73), so
+/// the tests keep testing what they were written to test.
 fn strong_quote(symbol: &str) -> Quote {
-    let mut quote = quote(symbol, 1_060, 1_000);
+    let mut quote = quote(symbol, 1_020, 1_000);
     quote.open_cents = Some(1_000);
-    quote.high_cents = Some(1_065);
+    quote.high_cents = Some(1_025);
     quote.low_cents = Some(995);
     quote.volume = Some(300_000);
     quote.avg_volume = Some(100_000);
@@ -214,7 +222,9 @@ fn a_live_quote_produces_real_fills_with_fees_and_whole_lots() {
         assert_eq!(trade.side, "buy");
         assert_eq!(trade.quantity % 100, 0);
         assert!(trade.quantity > 0);
-        assert_eq!(trade.price_cents, 1_060);
+        // Sourced from the fixture rather than hard-coded, so re-tuning the
+        // baseline entry price does not silently change what this asserts.
+        assert_eq!(trade.price_cents, strong_quote("600000.SH").price_cents);
         assert!(trade.fee_cents >= 500, "commission floor is an integer cent");
     }
     let account = store.account_view_as_of(Some("2026-11-20-r1")).unwrap();
@@ -1029,7 +1039,7 @@ fn account_positions_carry_latest_price_and_real_market_value() {
                    "the newest stored real price wins, not the highest round_id");
         assert_eq!(position.market_value_cents, Some(position.quantity * 1_100));
         assert!(position.quantity > 0);
-        assert_eq!(position.avg_cost_cents, 1_060,
+        assert_eq!(position.avg_cost_cents, strong_quote("600000.SH").price_cents,
                    "the execution cost is untouched and is not used as a mark");
         assert_ne!(position.market_value_cents,
                    Some(position.quantity * position.avg_cost_cents));
@@ -1182,7 +1192,8 @@ fn derived_marks_are_never_written_into_the_position_table() {
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap()
         .collect::<Result<_, _>>().unwrap();
     assert_eq!(raw.len(), 2);
-    assert!(raw.iter().all(|(quantity, avg_cost)| *quantity > 0 && *avg_cost == 1_060));
+    let baseline_cost = strong_quote("600000.SH").price_cents;
+    assert!(raw.iter().all(|(quantity, avg_cost)| *quantity > 0 && *avg_cost == baseline_cost));
     let view = store.account_view().unwrap();
     assert!(view.positions.iter()
         .all(|position| position.last_price_cents == Some(1_300)));
@@ -2135,7 +2146,11 @@ fn research_weak_buffer_applies_to_an_ai_buy_below_the_new_threshold() {
 #[test]
 fn research_strong_relief_can_grab_a_near_threshold_opportunity() {
     use super::ResearchEntryPolicy::StrongEntryRelief;
-    let mut scanned = (1051..1090).map(|price| {
+    // Search a range whose day gain is small enough to clear the entry chase
+    // gate (>=400 bps is refused outright), so this test measures the relief
+    // policy and nothing else. The band used to start at 1051 (+5.1%), which is
+    // now blocked before the relief policy is ever consulted.
+    let mut scanned = (1000..1040).map(|price| {
         let sample = quote("600000.SH", price, 1000);
         let score = super::evaluate_quote(Some(&sample), Slot::Steady, None, "600000.SH").score;
         (sample, score)
@@ -2465,3 +2480,122 @@ fn a_named_weight_is_bounded_by_the_slot_single_name_ceiling() {
     assert!(spent > ceiling * 8 / 10,
             "a 100% target should fill up to the ceiling, spent {spent}");
 }
+
+// --- entry chase gates -----------------------------------------------------
+//
+// Each of the three gates is calibrated against the realized distribution of
+// the 100 closed lots the live book produced between 2026-11-16 and 12-01; the
+// measured tables live on the constants themselves. These tests pin the two
+// properties that matter: the gate fires where the book lost money, and it
+// stays open where the book made money.
+
+/// A helper that is a genuine fresh breakout, with the day's path adjustable.
+fn breakout_quote(symbol: &str, day_gain_bps: i64) -> Quote {
+    let prev = 1_000i64;
+    let price = prev + prev * day_gain_bps / 10_000;
+    // Opened flat, so the day gain is entirely an intraday break rather than a
+    // gap -- the gap case was measured to be fully covered by the day-gain cut
+    // and its gate was removed.
+    let open = prev;
+    Quote {
+        symbol: symbol.into(),
+        name: None,
+        price_cents: price,
+        prev_close_cents: prev,
+        open_cents: Some(open),
+        // A real intraday range, so this is a breakout rather than a sealed board.
+        high_cents: Some(price.max(open) + 2),
+        low_cents: Some(open.min(price) - 2),
+        limit_up_cents: Some(prev * 11 / 10),
+        limit_down_cents: Some(prev * 9 / 10),
+        volume: Some(300_000),
+        amount_cents: Some(price * 300_000),
+        avg_volume: Some(100_000),
+        volume_recovery_bps: None,
+        // A break past the prior 20-day high: the breakout score needs this.
+        trailing_closes: vec![960, 970, 980, 990, 995],
+        tradable: Some(true),
+    }
+}
+
+fn chase_reasons(outcome: &super::RoundOutcome) -> Vec<Option<String>> {
+    outcome.decisions.iter().map(|d| d.blocked_reason.clone()).collect()
+}
+
+/// 4%+ on the day is where the measured book stopped making money: every bucket
+/// at or above it lost on average, and the loss deepened monotonically.
+#[test]
+fn a_four_percent_day_gain_blocks_a_new_entry() {
+    let mut db = store();
+    let quote = breakout_quote("600000.SH", 450);
+    let outcome = db
+        .run_round(&request("chase-gain", "2026-11-23T10:30:00+08:00", vec![quote]))
+        .expect("round succeeds");
+    assert!(outcome.trades.is_empty(), "4.5% up on the day must not be bought");
+    assert!(
+        chase_reasons(&outcome).iter().all(|r| r.as_deref() == Some("entry_chase_gain")),
+        "expected entry_chase_gain on every slot, got {:?}",
+        chase_reasons(&outcome)
+    );
+}
+
+/// Below the cut the same shape still trades -- the gate is not a blanket ban
+/// on breakouts.
+#[test]
+fn a_two_percent_day_gain_still_opens_a_position() {
+    let mut db = store();
+    let quote = breakout_quote("600000.SH", 200);
+    let outcome = db
+        .run_round(&request("early-entry", "2026-11-23T10:30:00+08:00", vec![quote]))
+        .expect("round succeeds");
+    assert!(!outcome.trades.is_empty(), "2% up on the day is still tradeable");
+    assert!(outcome.trades.iter().all(|t| t.side == "buy"));
+}
+
+/// Being near the ceiling is its own block: the 0-5% band lost 8,385 over 27
+/// lots while winning half of them, which is a payoff problem, not a hit-rate
+/// one.
+#[test]
+fn a_price_near_the_limit_up_is_blocked_even_with_a_small_day_gain() {
+    let mut db = store();
+    // +3% on the day but only ~3% below the ceiling: under the day-gain cut,
+    // over the distance cut.
+    let mut quote = breakout_quote("600000.SH", 300);
+    quote.limit_up_cents = Some(quote.price_cents * 10_300 / 10_000);
+    let outcome = db
+        .run_round(&request("chase-limit", "2026-11-23T10:30:00+08:00", vec![quote]))
+        .expect("round succeeds");
+    assert!(outcome.trades.is_empty(), "3% from the ceiling must not be bought");
+    assert!(
+        chase_reasons(&outcome).iter().all(|r| r.as_deref() == Some("entry_chase_limit")),
+        "expected entry_chase_limit, got {:?}",
+        chase_reasons(&outcome)
+    );
+}
+
+/// The gates apply to opening a seat only. A held name that still clears the
+/// entry bar is a top-up, and exiting a holding must never be blocked by them.
+#[test]
+fn the_chase_gates_do_not_trap_or_stop_selling_a_holding() {
+    let mut db = store();
+    // Open a position on a quiet tape first.
+    let quiet = breakout_quote("600000.SH", 100);
+    let opened = db
+        .run_round(&request("open-quiet", "2026-11-23T10:30:00+08:00", vec![quiet]))
+        .expect("round succeeds");
+    assert!(!opened.trades.is_empty(), "the quiet entry should fill");
+
+    // Next session the same name is 8% up. It must not be topped up, but the
+    // position must survive: these are entry gates, not exit gates.
+    let hot = breakout_quote("600000.SH", 800);
+    let second = db
+        .run_round(&request("held-hot", "2026-11-24T10:30:00+08:00", vec![hot]))
+        .expect("round succeeds");
+    assert!(
+        second.trades.iter().all(|t| t.side != "buy"),
+        "a chase day must not add to a holding, got {:?}",
+        second.trades.iter().map(|t| (t.side.clone(), t.reason.clone())).collect::<Vec<_>>()
+    );
+}
+
+

@@ -853,6 +853,43 @@ impl IntradayStore {
             &mut books,
             &mode,
         )?;
+        // Refuse to commit a round whose own writes disagree with the ledger.
+        //
+        // `reconcile()` existed but nothing ran it, so the 2026-11-16..12-01
+        // ledger accumulated three disagreements (a 620.11 CNY cash gap plus a
+        // phantom 2,700-share holding and a phantom -3,600-share sale) that
+        // only surfaced two weeks later, in a manual audit. Checking here is
+        // the difference between "a bad round is rejected" and "a bad round
+        // poisons the book forever": the append-only trade table has no way
+        // back, and the cash drift is invisible in the console because it is
+        // only ever compared against itself.
+        //
+        // Only the invariants a round can actually break are enforced. A drift
+        // that already exists (from before this guard) would otherwise make
+        // every future round fail, which converts a data problem into an
+        // outage; those are reported by `/v2/live/reconcile` and the probe, and
+        // repaired by an explicit audited fix, not silently by the kernel.
+        let drifted = reconcile_ledger(&transaction)?;
+        let introduced: Vec<_> = drifted
+            .iter()
+            .filter(|issue| !is_known_pre_guard_drift(issue))
+            .collect();
+        if !introduced.is_empty() {
+            let detail = introduced
+                .iter()
+                .map(|issue| {
+                    format!(
+                        "{}:{} (stored={} rebuilt={})",
+                        issue.kind, issue.subject, issue.stored, issue.rebuilt
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            transaction.rollback()?;
+            return Err(IntradayError::Rules(format!(
+                "round_would_corrupt_ledger: {detail}"
+            )));
+        }
         transaction.commit()?;
         Ok(outcome)
     }
@@ -1545,6 +1582,58 @@ pub struct LedgerInconsistency {
     pub subject: String,
 }
 
+/// Drift that already existed before the commit-time guard, and that the guard
+/// must therefore let through.
+///
+/// This is a **sealed** list, not a tolerance. Each entry names one exact
+/// disagreement (kind + subject + both numbers) that was audited by hand on
+/// 2026-12-01 against the 6.09 GB baseline snapshot, so the guard can protect
+/// every future round without turning a pre-existing data problem into a
+/// permanent outage. It must never grow: a new entry means a new bug, and the
+/// correct response to a new bug is to fix the write path, not to bless the
+/// damage.
+///
+/// The three entries below are one incident, not three:
+///
+/// * The account's cash is 620.11 CNY *lower* than replaying its own fills
+///   says, on the single round `2026-11-17-013010`. That round debited the
+///   aggressive book for a 3,600-share sale it never bought, so the position
+///   vanished and the proceeds were credited net of a cost basis the book had
+///   already paid.
+/// * `300010.SZ` is that phantom sale: -3,600 shares with no buy behind it.
+/// * `000153.SZ` is the reverse: a 2,700-share buy that was paid for, never
+///   sold, and then dropped from `position` with no trade row recording it.
+///
+/// Repairing them is a separate, audited correction (the cash gap and the two
+/// phantom positions are written back with explicit `void:` trade rows), after
+/// which this list must be emptied -- the guard asserting it sees nothing is
+/// what makes the repair verifiable.
+///
+/// Entries are stored as the **gap** (`rebuilt - stored`), not as the two
+/// absolute numbers, because that is the part a new round cannot change: every
+/// fill moves `stored` and `rebuilt` by the same amount, so the gap is the
+/// invariant that identifies this specific incident. Matching on absolutes
+/// would have matched for exactly one round and then silently stopped.
+const KNOWN_PRE_GUARD_DRIFT: &[(&str, &str, i64)] = &[
+    // rebuilt (3,601,773) - stored (3,539,762)
+    ("cash_mismatch", "", 62_011),
+    ("position_missing", "000153.SZ", 2_700),
+    ("position_missing", "300010.SZ", -3_600),
+];
+
+/// Whether this disagreement is one of the hand-audited pre-guard ones.
+///
+/// A free function rather than a method: the commit path calls it while the
+/// connection is mutably borrowed by an open transaction, so an `&self` method
+/// there does not compile. Comparing the gap rather than the absolutes is the
+/// point -- see `KNOWN_PRE_GUARD_DRIFT`.
+fn is_known_pre_guard_drift(issue: &LedgerInconsistency) -> bool {
+    let gap = issue.rebuilt.saturating_sub(issue.stored);
+    KNOWN_PRE_GUARD_DRIFT.iter().any(|(kind, subject, known_gap)| {
+        issue.kind == *kind && issue.subject == *subject && gap == *known_gap
+    })
+}
+
 impl IntradayStore {
     /// Replay the ledger and report every place it disagrees with itself.
     ///
@@ -1557,12 +1646,25 @@ impl IntradayStore {
     /// Read-only on purpose: this reports, it never repairs. A drift has a
     /// cause, and rewriting the balance would hide it.
     pub fn reconcile(&self) -> IntradayResult<Vec<LedgerInconsistency>> {
-        let mut out = Vec::new();
-        let account = ensure_account(&self.conn)?;
+        reconcile_ledger(&self.conn)
+    }
+
+}
+
+/// Replay the ledger against whatever connection or transaction is handed in.
+///
+/// A free function, not a method: the commit path needs to run this while the
+/// connection is already mutably borrowed by an open transaction, and asking
+/// `&self` there does not compile. A round must be able to ask "would these
+/// writes leave the book consistent?" *before* it commits, and that question
+/// can only be asked through the transaction holding the uncommitted fills.
+fn reconcile_ledger(conn: &impl ConnLike) -> IntradayResult<Vec<LedgerInconsistency>> {
+    let mut out = Vec::new();
+        let account = ensure_account(conn)?;
         // Every fill, not `trades()`: that one is deliberately capped at the
         // newest 1 000 for the console, and a reconcile over a truncated ledger
         // would report a phantom drift.
-        let mut statement = self.conn.prepare(
+        let mut statement = conn.prepare(
             "SELECT symbol, side, quantity, price_cents, fee_cents FROM trade \
              WHERE reason NOT LIKE 'void:%' ORDER BY id",
         )?;
@@ -1598,7 +1700,7 @@ impl IntradayStore {
         }
         // The two slot books must add up to the account: they are the same money
         // seen from two places, and a transfer bug would show here first.
-        let books = read_books(&self.conn)?;
+        let books = read_books(conn)?;
         let book_total: i64 = books.iter().map(|book| book.cash_cents).sum();
         if book_total != account.cash_cents {
             out.push(LedgerInconsistency {
@@ -1651,10 +1753,8 @@ impl IntradayStore {
                 });
             }
         }
-        Ok(out)
-    }
+    Ok(out)
 }
-
 
 /// Maximum points returned by the equity curve.
 ///

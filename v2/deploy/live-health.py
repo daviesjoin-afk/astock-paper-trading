@@ -91,6 +91,30 @@ report["slot_cash_sum"] = slot_total
 if slot_total != acc["cash_cents"]:
     issues.append("slot_cash_mismatch=%d" % (slot_total - acc["cash_cents"]))
 
+# The three checks above are only two of the four the kernel already knows how
+# to make. `/v2/live/reconcile` additionally replays every fill to rebuild the
+# cash balance and every position, and on 2026-12-01 it was reporting three
+# real disagreements (a 620.11 CNY cash gap, plus a phantom 2,700-share holding
+# and a phantom -3,600-share sale) that no probe had ever looked at. A ledger
+# that disagrees with its own trade history is not a monitorable system, so the
+# kernel's own verdict is now a hard failure here.
+reconcile = {"ok": None, "issues": []}
+try:
+    with urllib.request.urlopen("http://127.0.0.1:18765/v2/live/reconcile",
+                                timeout=20) as response:
+        reconcile = json.loads(response.read().decode())
+except Exception as error:
+    reconcile["error"] = type(error).__name__
+report["reconcile_ok"] = reconcile.get("ok")
+report["reconcile_issues"] = reconcile.get("issues") or []
+if reconcile.get("ok") is False:
+    for item in reconcile.get("issues") or []:
+        issues.append("ledger_%s:%s(stored=%s rebuilt=%s)" % (
+            item.get("kind"), item.get("subject") or "-",
+            item.get("stored"), item.get("rebuilt")))
+elif reconcile.get("ok") is None:
+    issues.append("reconcile_unavailable=%s" % reconcile.get("error", "unknown"))
+
 # --- LLM provider ---------------------------------------------------------
 # A 502 from the upstream means every account is in rate-limit cooldown, which
 # silently removes the AI from every round. That is what happened on
