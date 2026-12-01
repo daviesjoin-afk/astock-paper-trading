@@ -180,6 +180,13 @@ def collect(db: sqlite3.Connection) -> dict[str, Any]:
     buy_cases: list[dict[str, Any]] = []
     round_cases: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
+    # The kernel's own per-round AI-vs-neutral comparison, folded to a single
+    # summary: the model should know how often its advice actually moved a side
+    # and how many fills that produced, not just what those fills earned.
+    side_changed_total = 0
+    side_changed_rounds = 0
+    ai_owned_fills = 0
+    baseline_rounds_seen = 0
     for day in days:
         closing = _close_of(db, day)
         if closing is None:
@@ -206,6 +213,13 @@ def collect(db: sqlite3.Connection) -> dict[str, Any]:
                 continue
             if not isinstance(app, Mapping) or not app.get("accepted"):
                 continue
+            baseline_row = app.get("signal_baseline")
+            if isinstance(baseline_row, Mapping) and baseline_row.get("compared"):
+                baseline_rounds_seen += 1
+                side_changed_total += int(baseline_row.get("side_changed") or 0)
+                if (baseline_row.get("side_changed") or 0) > 0:
+                    side_changed_rounds += 1
+                ai_owned_fills += len(baseline_row.get("fills") or [])
             marks = _round_marks(db, row["round_id"])
             if not marks:
                 continue
@@ -241,7 +255,13 @@ def collect(db: sqlite3.Connection) -> dict[str, Any]:
                                     "mean_move_bps": sum(moves) // len(moves)})
     return {"days": days, "blocked": blocked_cases, "buys": buy_cases,
             "rounds": round_cases, "skipped_sessions": skipped,
-            "baseline": "same_window_median_move_to_session_close"}
+            "baseline": "same_window_median_move_to_session_close",
+            "side_changed_baseline": {
+                "rounds_with_baseline": baseline_rounds_seen,
+                "rounds_changing_a_side": side_changed_rounds,
+                "sides_changed": side_changed_total,
+                "ai_owned_fills": ai_owned_fills,
+            }}
 
 
 def _summary(cases: Iterable[Mapping[str, Any]]) -> dict[str, Any] | None:
@@ -280,6 +300,12 @@ def scorecard(memory: Mapping[str, Any]) -> dict[str, Any]:
     everything rose. `mean_bps` is the raw move and is reported only as context
     -- on a strong day it flatters every block. Cases that could not have been
     traded are counted in `non_executable` and excluded from every average.
+
+    `side_changed_baseline` joins the kernel's own signal baseline: per round,
+    how many AI-vs-neutral side changes happened and how many of the resulting
+    fills the AI alone owns. Feeding it back is what makes "the AI changed 347
+    sides last round" a fact the model can react to instead of a number only
+    the operator sees.
     """
     by_regime: dict[str, dict[str, Any]] = {}
     for regime in sorted({c["regime"] for c in memory["blocked"]} |
@@ -292,12 +318,16 @@ def scorecard(memory: Mapping[str, Any]) -> dict[str, Any]:
         if blocked or buys or rounds:
             by_regime[regime] = {"blocked_symbols": blocked, "named_buys": buys,
                                  "market_drift": rounds}
-    return {"basis": "same_window_median_move_from_call_round_to_session_close",
+    baseline = memory.get("side_changed_baseline")
+    out = {"basis": "same_window_median_move_from_call_round_to_session_close",
             "verdict_on": "excess_bps", "min_cases": MIN_CASES,
             "closed_sessions_only": True,
             "sessions": len(memory["days"]) - len(memory.get("skipped_sessions") or []),
             "skipped_sessions": len(memory.get("skipped_sessions") or []),
             "by_regime": by_regime}
+    if baseline:
+        out["side_changed_baseline"] = baseline
+    return out
 
 
 def main() -> int:
