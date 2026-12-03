@@ -27,7 +27,7 @@ jobs:
       - name: Rust release build
         run: cargo build --release --locked
 
-  data-sources:
+  research-contract:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -79,9 +79,9 @@ jobs:
                   )
           PY
 
-  web-e2e:
+  integration-smoke:
     runs-on: ubuntu-latest
-    needs: [rust-kernel, data-sources]
+    needs: [rust-kernel, research-contract]
     defaults:
       run:
         working-directory: v2
