@@ -328,3 +328,8 @@ value:072ca0857c48212d7220a97744ab2f7dcc86b7d622e1139de44df954ba49c799
 host:dashscope.aliyuncs.com
 host:api.siliconflow.cn
 host:kernel
+# Unit test SHA-256 fixtures and RFC 2606 .example test host in Rust CLI/settings tests
+value:815770730aed38e151bf944ab6b5fb845379238f096bd48945fd307186ed128d
+value:353a24025fdb8aa8aaee094af829ec27de7441f21c9dc76fbec450597bb51d8c
+value:1a2ca8ef81169150a331fa1a805cd3af2c5c6938a6e69d7c6c14c5e97fa2c5bc
+host:llm.example
