@@ -1,0 +1,6 @@
+[Unit]
+Description=Compact the AStock V2 intraday paper database offline
+
+[Service]
+Type=oneshot
+ExecStart=/opt/astock-live/scripts/compact-live-db.sh
