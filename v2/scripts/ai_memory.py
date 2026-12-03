@@ -26,7 +26,7 @@ Read-only. It never writes the ledger and never invents a missing price.
 """
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import datetime, time as time_cls, timedelta, timezone
 import json
@@ -172,10 +172,91 @@ def _case(round_id: str, close_id: str, symbol: str, regime: str,
     }
 
 
+def _post_mortem_tag(side: str, reason: str | None, move: int | None,
+                     main_force_state: str) -> str:
+    """A descriptive attribution, not a claim of causal certainty."""
+    if side == "buy":
+        if main_force_state == "distribution" or (move is not None and move <= -200):
+            return "bought_distribution_top"
+        if move is not None and move >= 150:
+            return "bought_trend_winner"
+        return "normal_entry"
+    if side == "sell":
+        if (reason in ("ai_force_sell", "score_exit", "rotation")
+                and move is not None and move >= 200):
+            return "sold_washout_bottom"
+        if move is not None and move <= -150:
+            return "good_risk_cut"
+        if reason == "partial_take_profit":
+            return "locked_profit"
+        return "normal_exit"
+    return "unknown_side"
+
+
+def _collect_trade_post_mortems(db: sqlite3.Connection, days: list[str],
+                                closes: Mapping[str, Mapping[str, int]],
+                                skipped: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Join fills to their contemporaneous decision and the next real close.
+
+    T+1 is the immediate later *closed trading session*, never simply the next
+    calendar date. Missing marks remain missing rather than becoming a zero move.
+    """
+    cases: list[dict[str, Any]] = []
+    skipped_by_day = {row["day"] for row in skipped}
+    for i, day in enumerate(days):
+        if day in skipped_by_day or day not in closes:
+            continue
+        rows = db.execute(
+            "SELECT t.round_id, t.slot, t.symbol, t.side, t.reason, "
+            "t.price_cents, d.factors_json FROM trade t "
+            "LEFT JOIN decision d ON d.round_id=t.round_id AND d.slot=t.slot "
+            "AND d.symbol=t.symbol WHERE t.round_id LIKE ? "
+            "ORDER BY t.round_id, t.slot, t.symbol, t.side", (day + "-%",)).fetchall()
+        next_day = next((later for later in days[i + 1:]
+                         if later in closes and later not in skipped_by_day), None)
+        for row in rows:
+            try:
+                factors = json.loads(row["factors_json"] or "{}")
+            except (TypeError, ValueError):
+                factors = {}
+            state = factors.get("main_force_state") if isinstance(factors, Mapping) else None
+            if state not in ("accumulation", "markup", "washout", "distribution",
+                             "neutral", "unknown"):
+                state = "unknown"
+            same_price = closes[day].get(row["symbol"])
+            next_price = closes[next_day].get(row["symbol"]) if next_day else None
+            if next_price:
+                ref_day, ref_price = next_day, next_price
+                window = "next_closed_session_close"
+            elif same_price:
+                ref_day, ref_price = day, same_price
+                window = "same_session_close"
+            else:
+                ref_day, ref_price = None, None
+                window = "no_close_available"
+            move = _move_bps(row["price_cents"], ref_price) if ref_price else None
+            cases.append({
+                "day": day, "round_id": row["round_id"], "slot": row["slot"],
+                "symbol": row["symbol"], "side": row["side"], "reason": row["reason"],
+                "trade_price_cents": row["price_cents"], "main_force_state": state,
+                "reference_day": ref_day, "reference_price_cents": ref_price,
+                "reference_window": window, "post_move_bps": move,
+                "post_mortem": _post_mortem_tag(row["side"], row["reason"], move, state),
+            })
+    return cases
+
+
 def collect(db: sqlite3.Connection) -> dict[str, Any]:
     """Every AI call with its forward outcome, grouped by market regime."""
     days = [r["d"] for r in db.execute(
         "SELECT DISTINCT substr(round_id,1,10) d FROM round ORDER BY d")]
+    # Older ledgers predate the post-mortem tables. Keep the original observer
+    # available on those files rather than turning their whole card into an error.
+    tables = {r[0] for r in db.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    has_trade_memory = {"trade", "decision"} <= tables
+    trade_cases: list[dict[str, Any]] = []
+    closes: dict[str, Any] = {}
     blocked_cases: list[dict[str, Any]] = []
     buy_cases: list[dict[str, Any]] = []
     round_cases: list[dict[str, Any]] = []
@@ -197,7 +278,7 @@ def collect(db: sqlite3.Connection) -> dict[str, Any]:
             skipped.append({"day": day, "reason": closing})
             continue
         close_id, close_marks = closing
-        close_prices = _prices(close_marks)
+        closes[day] = close_prices = _prices(close_marks)
         rows = db.execute(
             "SELECT o.round_id, o.application_json, r.regime FROM ai_observation o "
             "JOIN round r USING(round_id) "
@@ -219,7 +300,14 @@ def collect(db: sqlite3.Connection) -> dict[str, Any]:
                 side_changed_total += int(baseline_row.get("side_changed") or 0)
                 if (baseline_row.get("side_changed") or 0) > 0:
                     side_changed_rounds += 1
-                ai_owned_fills += len(baseline_row.get("fills") or [])
+                ai_owned_fills += sum(
+                    1
+                    for fill in baseline_row.get("fills") or []
+                    if isinstance(fill, Mapping)
+                    and fill.get("side") in ("buy", "sell")
+                    and fill.get("without_ai") in ("buy", "sell", "hold", "blocked")
+                    and fill["side"] != fill["without_ai"]
+                )
             marks = _round_marks(db, row["round_id"])
             if not marks:
                 continue
@@ -253,8 +341,11 @@ def collect(db: sqlite3.Connection) -> dict[str, Any]:
                                     "bias": app.get("bias"),
                                     "baseline_bps": baseline,
                                     "mean_move_bps": sum(moves) // len(moves)})
+    if has_trade_memory:
+        trade_cases = _collect_trade_post_mortems(db, days, closes, skipped)
     return {"days": days, "blocked": blocked_cases, "buys": buy_cases,
             "rounds": round_cases, "skipped_sessions": skipped,
+            "trades": trade_cases,
             "baseline": "same_window_median_move_to_session_close",
             "side_changed_baseline": {
                 "rounds_with_baseline": baseline_rounds_seen,
@@ -327,6 +418,31 @@ def scorecard(memory: Mapping[str, Any]) -> dict[str, Any]:
             "by_regime": by_regime}
     if baseline:
         out["side_changed_baseline"] = baseline
+    trades = memory.get("trades") or []
+    if trades:
+        by_main_force: dict[str, Any] = {}
+        states = ("accumulation", "markup", "washout", "distribution", "neutral", "unknown")
+        for state in states:
+            rows = [row for row in trades if row.get("main_force_state") == state]
+            if not rows:
+                continue
+            rows_with_moves = [row for row in rows if row.get("post_move_bps") is not None]
+            moves = [row["post_move_bps"] for row in rows_with_moves]
+            buy_moves = [row["post_move_bps"] for row in rows_with_moves
+                         if row.get("side") == "buy"]
+            sell_moves = [row["post_move_bps"] for row in rows_with_moves
+                          if row.get("side") == "sell"]
+            counts: Counter[str] = Counter(row["post_mortem"] for row in rows)
+            by_main_force[state] = {
+                "trades": len(rows),
+                "buys": sum(row.get("side") == "buy" for row in rows),
+                "sells": sum(row.get("side") == "sell" for row in rows),
+                "mean_post_move_bps": (sum(moves) // len(moves)) if moves else None,
+                "buy_mean_post_move_bps": (sum(buy_moves) // len(buy_moves)) if buy_moves else None,
+                "sell_mean_post_move_bps": (sum(sell_moves) // len(sell_moves)) if sell_moves else None,
+                "post_mortem_counts": dict(sorted(counts.items())),
+            }
+        out["by_main_force"] = by_main_force
     return out
 
 

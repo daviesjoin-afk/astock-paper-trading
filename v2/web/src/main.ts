@@ -103,7 +103,6 @@ const theme = (): void => {
   const dark = root.dataset.theme === "dark";
   root.dataset.theme = dark ? "light" : "dark";
   const button = byTestId<HTMLButtonElement>("theme-toggle");
-  button.textContent = dark ? "深色" : "浅色";
   button.setAttribute("aria-pressed", String(!dark));
 };
 
@@ -123,6 +122,13 @@ setLiveRouteApplier((route) => applyRoute(route));
  * already returning one.
  */
 const ALWAYS_FRESH = new Set<string>(["research/candidates"]);
+
+function revealActiveTab(rail: HTMLElement): void {
+  const selected = rail.querySelector<HTMLElement>(".active");
+  if (selected && rail.scrollWidth > rail.clientWidth) {
+    rail.scrollLeft = selected.offsetLeft - (rail.clientWidth - selected.offsetWidth) / 2;
+  }
+}
 
 function renderModuleNav(activeModule: string): void {
   const host = byId("module-nav");
@@ -148,6 +154,7 @@ function renderModuleNav(activeModule: string): void {
     });
     host.appendChild(button);
   }
+  revealActiveTab(host);
 }
 
 function renderViewNav(route: Route): void {
@@ -174,6 +181,7 @@ function renderViewNav(route: Route): void {
     });
     nav.appendChild(button);
   }
+  revealActiveTab(nav);
 }
 
 function applyRoute(route: Route): void {

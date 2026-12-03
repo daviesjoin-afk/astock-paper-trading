@@ -10,6 +10,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import sys
 from pathlib import Path
+import threading
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -82,6 +83,23 @@ class FetchTests(unittest.TestCase):
         block = news.digest_news(client, self.snapshot(), watch={"600000.SH"}, now=NOW)
         self.assertEqual(len(block["items"]), 1)
         self.assertEqual(block["items"][0]["wire"], "eastmoney_global_news")
+
+    def test_independent_wire_and_symbol_requests_overlap(self):
+        started_symbol = threading.Event()
+
+        class Client:
+            def call(self, name, *args, **kwargs):
+                if name == "cls_telegraph" and started_symbol.wait(timeout=1):
+                    return [{"title": "浦发银行市场快讯", "time": stamp(2)}]
+                if name == "eastmoney_stock_news":
+                    started_symbol.set()
+                    return [{"title": "浦发银行公司公告", "time": stamp(1)}]
+                return []
+
+        block = news.digest_news(Client(), self.snapshot(), watch=["600000.SH"], now=NOW)
+        self.assertEqual([item["wire"] for item in block["items"]],
+                         ["eastmoney_stock_news", "cls_telegraph"])
+        self.assertEqual(block["counts"]["per_symbol_queries"], 1)
 
     def test_the_block_is_bounded(self):
         rows = [{"title": f"浦发银行 消息{i}", "content": "", "time": stamp(1)}

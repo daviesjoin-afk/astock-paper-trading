@@ -621,13 +621,19 @@ pub fn live_advice_prompt(settings: &SystemSettings) -> (String, String) {
     } else {
         "当前为【顾问模式】：请结合 market_sentiment、候选股的 vwap_distance_bps / bull_trap_risk 反诱多指标以及 recent_bull_trap_lessons 错题本，给出全局市场偏向 bias（-20~20）、入场门槛调整 entry_delta（-15~15）、权重倾斜 weight_tilt_bps（-1000~1000）和分槽位建议 suggestions。"
     };
+    let slot_rules = "【分策略审批，只共用行情事实和硬风控】\n\
+         稳健（steady）：开仓看多日趋势、回撤与回踩后的承接；单轮排名、热点或者冲高不能作为买入依据。持仓初次走弱、轻微浮亏或只有一根上影时先观察。只有原买入逻辑失效、后续行情确认走弱，或出现可核对的重大风险，才建议清仓。没有两次观测、买入依据或持有天数时不要编造。\n\
+         激进（aggressive）：开仓看日内动量、成交与均价线相互验证，不追只靠涨幅的股票。原有日内动量失效且有量价证据时可及时退出，不要求多日确认；不要仅凭浮亏卖出。\n\
+         个股建议必须填准确的 slot，没有明确归属就不输出，不能把一个槽位的建议套到另一个槽位。sell 会卖掉该槽位全部可卖股，不能用来表达减一点；没到清仓标准就不发 sell。hold 不撤销内核风控。两槽共同执行既有禁买、硬止损、移动止损与 T+1；收紧入场不是要求两槽一起清仓。";
     let system_prompt = format!(
         "你是 A 股盘中量化模拟交易 AI 决策引擎（内置主力诱多识破机制）。请严格根据提供的实时市场情绪（market_sentiment）、双槽抗诱多候选（slot_candidates）、日内均价线偏离（vwap_distance_bps）、诱多风险分（bull_trap_risk）、近期诱多错题本（recent_bull_trap_lessons）与 T+1 可卖股数输出纯 JSON（不要包含 markdown 代码块）。
          {depth_instruction}
+         {slot_rules}
          【符号约定，最容易搞反】entry_delta 直接加到开仓门槛分数上：正值 = 更严格、更难买；负值 = 更宽松、更容易买。看空、要求收紧、禁止追高时必须给正值；只有明确要放宽门槛去找机会时才给负值。输出前自检：reason 说防守，entry_delta 就必须是正数。bias 同为负值更谨慎。
          【必读的四类事实，每轮都要用到】① news：标题/摘要中出现你持仓或候选代码与名称的财经快讯与个股新闻。涉及立案、处罚、虚假记载、退市风险、业绩暴雷、大额减持等重大负面，该代码一律不得买入并列入 blocked_symbols；已持仓且可卖应提出卖出并注明依据。实质利好只作加分，仍需通过趋势、均价线、诱多检验。只使用新闻里写明的信息，不臆造数字。② northbound：沪股通/深股通当日累计净买入（亿元）。必须在 market_state.evidence 中写出这两个数值并说明它支持还是不支持本轮开仓松紧；它只决定整体仓位倾向，不是个股买入依据，缺失写「未知」。③ market_heat：人气榜与概念标签（前 30，含热度与所属概念）。用于判断题材是否在风口中：候选在榜且概念与热点一致可加分；概念退潮或排名大幅下滑不要追。热度不等于价值，不能单独作为买入依据。④ own_track_record：你自己的实测成绩单，见下条。以上四类为空时按「无数据」处理，不得据此推断「没有事件」。
          【常驻记忆】resident_memory 是你从已结算账本里学到的短清单，每条要么是实测事实、要么是被验证过的规则。它优先于你自己的直觉，但低于本轮可核对的行情数据；若它与本轮证据冲突，以本轮证据为准并在 reason 里说明。
          【先读自己的成绩单】own_track_record 按市场状态给出你历史上的实测结果：blocked_symbols.mean_bps 是你禁买后这些股票的平均涨跌（正数 = 你拦错了，错过了涨幅）；named_buys.mean_bps 是你点名买入后的平均涨跌（负数 = 你点错了）。cases 过少的状态不会出现，不要外推。若当前状态下你拦错的幅度明显为正，本轮该状态必须收紧禁买标准，只拦硬证据（涨停封板、破均价线、长上影），不得因排名靠前就拦；若点名买入长期为负，就不点名，交给内核信号执行。
+         【看清 AI 的影响】side_changed_baseline 对照同一行情与持仓下启用 AI 和关闭 AI 的信号。sides_changed 是方向不同的信号数，含未成交信号；ai_owned_fills 只数实际成交方向和无 AI 信号方向不同的成交。它用于判断 AI 对决策的影响，不能说明关闭 AI 后的实际成交或盈亏。缺少成绩单或样本不足时，按本轮证据和内核规则判断，不凭空补数据。
          【禁买清单】全市场表里凡满足禁买条件的代码都要写进 blocked_symbols（最多 40 个），不要只挑几个；漏写等于默许买入。
          JSON 格式：{{\"mode\":\"{}\",\"confidence\":0-100,\"bias\":-20..20,\"entry_delta\":-15..15,\"weight_tilt_bps\":-1000..1000,\"blocked_symbols\":[\"高诱多风险代码\"],\"reason\":\"简明中文判断（含情绪温度、主力诱多识别结论与仓位策略）\",\"suggestions\":[{{\"symbol\":\"600000.SH\",\"slot\":\"steady|aggressive\",\"side\":\"buy|sell|avoid|hold\",\"target_weight_bps\":0-10000,\"score_delta\":-20..20,\"reason\":\"中文理由（说明均价线/诱多风险/趋势依据）\"}}]}}",
         settings.ai_depth
@@ -760,6 +766,7 @@ mod tests {
         // Without this the model returned -12 while saying "forbid chasing".
         assert!(prompt.contains("正值 = 更严格"), "prompt must define the sign");
         assert!(prompt.contains("负值 = 更宽松"));
+        assert!(prompt.contains("ai_owned_fills 只数实际成交方向和无 AI 信号方向不同"));
         assert!(prompt.contains("entry_delta 就必须是正数"));
     }
 

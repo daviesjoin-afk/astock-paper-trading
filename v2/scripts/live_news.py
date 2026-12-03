@@ -45,6 +45,7 @@ MAX_TITLE_CHARS = 120
 # auditable without shipping the whole discarded feed.
 MAX_REJECTED = 5
 SHANGHAI = timezone(timedelta(hours=8))
+HEADLINE_WIRES = ("cls_telegraph", "eastmoney_global_news")
 
 
 def _now() -> datetime:
@@ -86,14 +87,14 @@ def fetch_headlines(client: Any, *, page_size: int = 50) -> list[dict[str, Any]]
     fail the caller gets an empty list and says so, rather than a stale cache
     presented as current news.
     """
-    wires = (("cls_telegraph", {"page_size": page_size}),
-             ("eastmoney_global_news", {"page_size": page_size}))
-    # The two wires are independent, so they are fetched together: sequentially
-    # they cost their sum, and this runs inside a three-minute round budget.
-    with ThreadPoolExecutor(max_workers=len(wires)) as pool:
-        fetched = list(pool.map(lambda wire: _safe_call(client, *wire), wires))
+    with ThreadPoolExecutor(max_workers=len(HEADLINE_WIRES)) as pool:
+        return _normalize_headlines(pool.map(
+            lambda name: _safe_call(client, name, {"page_size": page_size}), HEADLINE_WIRES))
+
+
+def _normalize_headlines(fetched: Iterable[Sequence[Any]]) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
-    for (name, _kwargs), rows in zip(wires, fetched):
+    for name, rows in zip(HEADLINE_WIRES, fetched):
         for row in rows:
             if not isinstance(row, Mapping):
                 continue
@@ -246,7 +247,14 @@ def digest_news(client: Any, snapshot: Mapping[str, Any], *,
     watch_list = list(dict.fromkeys(watch))
     query_list = (list(dict.fromkeys(per_symbol_watch))
                   if per_symbol_watch is not None else watch_list)[:symbol_limit]
-    raw = fetch_headlines(client, page_size=page_size)
+    with ThreadPoolExecutor(max_workers=min(6, len(HEADLINE_WIRES) + len(query_list))) as pool:
+        headline_jobs = [pool.submit(_safe_call, client, wire, {"page_size": page_size})
+                         for wire in HEADLINE_WIRES]
+        symbol_jobs = [pool.submit(fetch_symbol_news, client, symbol,
+                                   name=names.get(symbol), page_size=per_symbol)
+                       for symbol in query_list]
+        raw = _normalize_headlines(job.result() for job in headline_jobs)
+        per_symbol_rows = [job.result() for job in symbol_jobs]
     fresh: list[dict[str, Any]] = []
     dropped = Counter()
     rejected: list[dict[str, Any]] = []
@@ -267,13 +275,7 @@ def digest_news(client: Any, snapshot: Mapping[str, Any], *,
     # Per-symbol lookup, newest first, for the names we actually hold.
     seen_titles = {item["title"] for item in linked}
     extra: list[dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=max(1, min(6, len(query_list)))) as pool:
-        per_symbol_rows = list(pool.map(
-            lambda symbol: fetch_symbol_news(client, symbol,
-                                             name=names.get(symbol),
-                                             page_size=per_symbol),
-            query_list))
-    for _symbol, rows in zip(query_list, per_symbol_rows):
+    for rows in per_symbol_rows:
         for item in rows:
             verdict = _time_verdict(item, current,
                                     timedelta(minutes=FRESH_MINUTES * 8))

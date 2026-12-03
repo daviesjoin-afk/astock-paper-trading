@@ -26,6 +26,7 @@ pub const MAX_BLOCKED_SYMBOLS: usize = 40;
 pub const MAX_TEXT_CHARS: usize = 512;
 pub const MAX_RAW_ADVICE_CHARS: usize = 16_000;
 const MAX_FACTOR_BPS: i64 = 1_000_000;
+const VWAP_MAX_RECOVERY_BPS: i64 = 60;
 
 /// Day gain above which a new entry is a chase, in bps of the previous close.
 ///
@@ -125,6 +126,12 @@ pub struct AdviceSuggestion {
     pub reason: Option<String>,
     #[serde(default)]
     pub slot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bull_case: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bear_case: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalidation_price_cents: Option<i64>,
 }
 
 /// A bounded suggestion. Unknown sides become inert `ignore`.
@@ -140,6 +147,12 @@ pub struct ClampedSuggestion {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bull_case: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bear_case: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalidation_price_cents: Option<i64>,
 }
 
 impl ClampedSuggestion {
@@ -296,6 +309,12 @@ pub struct FactorBreakdown {
     pub momentum_open_bps: Option<i64>,
     pub intraday_position_bps: Option<i64>,
     pub volume_ratio_bps: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vwap_distance_bps: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pulse_volume_ratio_bps: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_force_state: Option<String>,
     pub amplitude_bps: Option<i64>,
     pub limit_distance_bps: Option<i64>,
     pub kbar_body_bps: Option<i64>,
@@ -333,6 +352,8 @@ pub struct DecisionSignal {
     pub ai_applied: bool,
     pub factors: FactorBreakdown,
     pub note: String,
+    #[serde(skip)]
+    pub(super) risk_exit: bool,
 }
 
 /// Clamp raw advice without any I/O. `apply_ai_advice` binds it to a round;
@@ -493,6 +514,11 @@ fn clamp_inner(round_id: &str, advice: Option<Advice>) -> AiApplication {
             target_weight_bps,
             reason: reason_text,
             slot: slot_filter,
+            bull_case: item.bull_case.as_deref()
+                .map(|text| truncate_chars(text.trim(), MAX_TEXT_CHARS)),
+            bear_case: item.bear_case.as_deref()
+                .map(|text| truncate_chars(text.trim(), MAX_TEXT_CHARS)),
+            invalidation_price_cents: item.invalidation_price_cents.filter(|price| *price > 0),
         });
     }
     let mode = match advice
@@ -645,8 +671,75 @@ fn checked_bps(numerator: i128, denominator: i128) -> Option<i64> {
         .map(|value| value.clamp(-MAX_FACTOR_BPS, MAX_FACTOR_BPS))
 }
 
-/// Deterministic factor extraction. `amount_cents` is audit-only and volume is
-/// never interpreted as money flow. Missing facts produce `None` plus a note.
+fn vwap_distance_bps(quote: &Quote) -> Option<i64> {
+    if !quote.has_live_price()
+        || quote.volume_recovery_bps.is_some_and(|bps| !(0..=VWAP_MAX_RECOVERY_BPS).contains(&bps))
+    {
+        return None;
+    }
+    let amount = i128::from(quote.amount()?);
+    let notional_at_last_price = i128::from(quote.price_cents) * i128::from(quote.volume()?);
+    if notional_at_last_price > amount * 5 || amount > notional_at_last_price * 5 {
+        return None;
+    }
+    // Keep the fractional cent in amount / shares until the final bps rounding.
+    checked_bps(notional_at_last_price - amount, amount)
+}
+
+/// Classify the observed price/volume pattern, not actual institutional flow.
+/// Keep the thresholds in sync with the Python observer's digest.
+pub fn classify_main_force(factors: &FactorBreakdown) -> &'static str {
+    let (Some(mom_prev), Some(mom_open), Some(vwap), Some(intraday_pos), Some(upper_wick)) = (
+        factors.momentum_prev_close_bps,
+        factors.momentum_open_bps,
+        factors.vwap_distance_bps,
+        factors.intraday_position_bps,
+        factors.kbar_upper_wick_bps,
+    ) else {
+        return "neutral";
+    };
+    let lower_wick = factors.kbar_lower_wick_bps;
+    let pulse_vol = factors.pulse_volume_ratio_bps;
+    let vol_ratio = factors.volume_ratio_bps;
+
+    if (mom_prev >= 300 && vwap <= -120 && mom_open <= -30)
+        || (mom_prev >= 350 && upper_wick >= 150 && intraday_pos <= 5_500)
+        || (pulse_vol.is_some_and(|pulse| pulse >= 30_000)
+            && mom_prev >= 250
+            && (mom_open <= 0 || vwap <= -80))
+    {
+        "distribution"
+    } else if mom_prev >= 150
+        && mom_open >= 50
+        && vwap >= 50
+        && intraday_pos >= 6_500
+        && upper_wick < 120
+    {
+        "markup"
+    } else if (-150..=350).contains(&mom_prev)
+        && vwap >= -50
+        && intraday_pos >= 5_500
+        && upper_wick < 150
+        && (lower_wick.is_some_and(|wick| wick >= 60)
+            || pulse_vol.is_some_and(|pulse| pulse >= 12_000)
+            || vol_ratio.is_some_and(|volume| volume >= 12_000))
+    {
+        "accumulation"
+    } else if (-250..=150).contains(&mom_open)
+        && (-120..=30).contains(&vwap)
+        && upper_wick < 120
+        && (pulse_vol.is_some_and(|pulse| pulse <= 8_500)
+            || (pulse_vol.is_none() && vol_ratio.is_some_and(|volume| volume <= 9_500))
+            || lower_wick.is_some_and(|wick| wick >= 50))
+    {
+        "washout"
+    } else {
+        "neutral"
+    }
+}
+
+/// Deterministic factor extraction. Turnover is an input to VWAP, not
+/// evidence of money flow. Missing factors are never replaced with zeros.
 pub fn factor_breakdown(quote: &Quote) -> FactorBreakdown {
     let mut factors = FactorBreakdown::default();
     if !quote.has_live_price() {
@@ -721,6 +814,17 @@ pub fn factor_breakdown(quote: &Quote) -> FactorBreakdown {
         factors.notes.push("amount_missing_audit".into());
     }
 
+    factors.vwap_distance_bps = vwap_distance_bps(quote);
+    factors.pulse_volume_ratio_bps = quote
+        .pulse_volume_ratio_bps
+        .filter(|ratio| *ratio >= 0)
+        .map(|ratio| ratio.min(MAX_FACTOR_BPS));
+    let main_force = classify_main_force(&factors);
+    factors.main_force_state = Some(main_force.into());
+    if main_force != "neutral" {
+        factors.notes.push(format!("main_force:{main_force}"));
+    }
+
     let up = quote.effective_limit_up() as i128;
     let down = quote.effective_limit_down() as i128;
     let distance = (up - price).min(price - down).max(0);
@@ -792,7 +896,7 @@ pub fn evaluate_quote(
         .map(|item| {
             item.active_suggestions()
                 .iter()
-                .filter(|candidate| candidate.symbol == symbol)
+                .filter(|candidate| candidate.symbol == symbol && candidate.matches_slot(slot))
                 .fold(0i64, |sum, candidate| {
                     sum.saturating_add(candidate.score_delta)
                 })
@@ -879,6 +983,13 @@ fn score_from_factors(
         .clamp(-100, 100) as i64
 }
 
+pub fn is_st_or_delisting_name(name: Option<&str>) -> bool {
+    name.is_some_and(|name| {
+        let name = name.trim().to_uppercase();
+        name.contains("ST") || name.contains('退')
+    })
+}
+
 /// All candidate signals for one round, ordered by symbol then slot. Held
 /// symbols without a live quote are explicit no-quote decisions, not zeros
 /// silently treated as tradable.
@@ -952,8 +1063,8 @@ pub(super) fn score_candidates_for_research(
             let mut notes = evaluated.factors.notes.clone();
             // "Do not buy this" applies to additions as well as new seats.
             let ai_blocked = blocked_symbols.contains(symbol.as_str());
+            let mut risk_exit = false;
             let mut side = if held.is_some() {
-                let mut sell = reached_threshold;
                 if let (Some(quote), Some(position)) = (quote, held)
                     && quote.has_live_price()
                     && position.avg_cost_cents > 0
@@ -965,7 +1076,7 @@ pub(super) fn score_candidates_for_research(
                     .unwrap_or(0);
                     let (stop_loss, take_profit) = slot.exit_bands();
                     if pnl_bps <= stop_loss || pnl_bps >= take_profit {
-                        sell = true;
+                        risk_exit = true;
                         notes.push("stop_or_take_profit".into());
                     }
                     // Trailing stop: give back a measured share of the peak gain
@@ -983,12 +1094,12 @@ pub(super) fn score_candidates_for_research(
                         let floor = position.avg_cost_cents
                             + peak_gain * (BPS - TRAILING_GIVEUP_BPS) / BPS;
                         if quote.price_cents <= floor && pnl_bps > 0 {
-                            sell = true;
+                            risk_exit = true;
                             notes.push("trailing_stop".into());
                         }
                     }
                 }
-                if sell {
+                if risk_exit || reached_threshold {
                     "sell".to_string()
                 } else if !ai_blocked && evaluated.score >= entry_threshold {
                     // A held name that still clears the entry bar is a top-up,
@@ -1020,17 +1131,7 @@ pub(super) fn score_candidates_for_research(
             let mom_open = evaluated.factors.momentum_open_bps.unwrap_or(0);
             let upper_wick = evaluated.factors.kbar_upper_wick_bps.unwrap_or(0);
             let limit_dist = evaluated.factors.limit_distance_bps.unwrap_or(1_000);
-            // Compute intraday VWAP distance in bps when both volume and amount are present
-            let vwap_distance_bps: Option<i64> = quote.and_then(|q| {
-                let vol = q.volume()?;
-                let amt = q.amount()?;
-                let vwap = amt / vol;
-                if vwap > 0 {
-                    checked_bps(q.price_cents as i128 - vwap as i128, vwap as i128)
-                } else {
-                    None
-                }
-            });
+            let vwap_distance_bps = evaluated.factors.vwap_distance_bps;
             if let Some(vwap_bps) = vwap_distance_bps
                 && vwap_bps <= -150
                 && mom_prev >= 300
@@ -1055,7 +1156,9 @@ pub(super) fn score_candidates_for_research(
                     && suggestion_side == Some("buy")
                     && (held.is_none() || advice.is_deep())
                 {
-                    if chase_or_bull_trap {
+                    if risk_exit {
+                        notes.push("ai_buy_ignored_risk_exit".into());
+                    } else if chase_or_bull_trap {
                         notes.push("ai_chase_guarded".into());
                     } else {
                         if held.is_some() && side != "buy" {
@@ -1122,6 +1225,39 @@ pub(super) fn score_candidates_for_research(
             {
                 blocked_reason = Some("research_entry_gate".into());
             }
+            if blocked_reason.is_none()
+                && side == "buy"
+                && quote.is_some_and(|item| is_st_or_delisting_name(item.name.as_deref()))
+            {
+                blocked_reason = Some("st_or_delisting".into());
+            }
+            if blocked_reason.is_none() {
+                match evaluated.factors.main_force_state.as_deref() {
+                    Some("distribution") if held.is_none() && side == "buy" => {
+                        blocked_reason = Some("main_force_distribution".into());
+                    }
+                    Some("washout")
+                        if held.is_some()
+                            && !risk_exit
+                            && !reached_threshold
+                            && side == "sell"
+                            && notes.iter().any(|note| note == "ai_force_sell") =>
+                    {
+                        blocked_reason = Some("main_force_washout_hold".into());
+                    }
+                    _ => {}
+                }
+            }
+            if blocked_reason.is_none()
+                && side == "buy"
+                && let Some(inv) = matched_suggestion
+                    .filter(|item| item.side == "buy")
+                    .and_then(|item| item.invalidation_price_cents)
+                    .filter(|price| *price > 0)
+                && quote.is_some_and(|q| q.has_live_price() && q.price_cents <= inv)
+            {
+                blocked_reason = Some("ai_thesis_invalidated".into());
+            }
             if blocked_reason.is_some() {
                 side = "hold".into();
             }
@@ -1142,6 +1278,7 @@ pub(super) fn score_candidates_for_research(
                 ai_applied,
                 factors: evaluated.factors,
                 note: notes.join("; "),
+                risk_exit,
             });
         }
     }
@@ -1290,6 +1427,7 @@ mod tests {
             volume: Some(110_000),
             amount_cents: Some(113_300_000),
             avg_volume: Some(100_000),
+            pulse_volume_ratio_bps: None,
             volume_recovery_bps: None,
             trailing_closes: Vec::new(),
             tradable: Some(true),

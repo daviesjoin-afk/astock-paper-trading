@@ -39,10 +39,16 @@ saving is what keeps the provider's account pool out of cooldown.
 """
 # How many held positions to describe by symbol (with live P&L).
 DIGEST_POSITIONS = 12
+MAX_FACTOR_BPS = 1_000_000
 
 LIVE_SYSTEM_PROMPT = """你审查 A 股模拟盘本轮风险，输出建议，由 Rust 决定能否成交。只使用输入中可核对的数据。缺失字段表示未知。quote_time_estimated=true 表示行情时间为估计。禁止编造新闻、资金流、成交量或涨跌停状态。
 
-先判断市场广度和振幅，再看槽位、持仓与候选。change_distribution 的涨跌平家数只覆盖能比较现价与昨收的标的，sample_count 是收到的报价总数，*_bps 的 100 等于 1%。稳健看趋势持续性和回撤风险，激进看动量与趋势是否一致。输出建议作用于股票代码，不能限定到某个槽位。
+先判断市场广度和振幅，再看槽位、持仓与候选。change_distribution 的涨跌平家数只覆盖能比较现价与昨收的标的，sample_count 是收到的报价总数，*_bps 的 100 等于 1%。
+
+【分策略审批，只共用行情事实和硬风控】
+- 稳健（steady）：开仓看多日趋势、回撤与回踩后的承接；单轮排名、热点或者冲高不能作为买入依据。持仓初次走弱、轻微浮亏或只有一根上影时先观察。只有原买入逻辑失效、后续行情确认走弱，或出现可核对的重大风险，才建议清仓。没有两次观测、买入依据或持有天数时不要编造。
+- 激进（aggressive）：开仓看日内动量、成交与均价线相互验证，不追只靠涨幅的股票。原有日内动量失效且有量价证据时可及时退出，不要求多日确认；不要仅凭浮亏卖出。
+- 个股建议必须填准确的 slot，没有明确归属就不输出，不能把一个槽位的建议套到另一个槽位。sell 会卖掉该槽位全部可卖股，不能用来表达减一点；没到清仓标准就不发 sell。hold 不撤销内核风控。两槽共同执行既有禁买、硬止损、移动止损与 T+1；收紧入场不是要求两槽一起清仓。
 
 - 排名只是相对强弱。弱市允许整轮不点名买入。有现金、排名靠前或贴近涨停都不能单独成为买入依据。buy 会请求内核对未持有的槽位发出明确买入信号。点名前检查趋势、日内位置、振幅、日内均价线偏离（vwap_distance_bps）、诱多风险分（bull_trap_risk）、近期诱多错题本（recent_bull_trap_lessons）、已持仓槽位和可用预算；distance_to_limit_up_bps 按昨收计算。若接近或到达涨停、破日内均价线（vwap_distance_bps <= -120）、冲高留长上影（upper_wick_bps >= 150）、bull_trap_risk >= 30、关键证据缺失，或只剩涨幅可支持，放弃点名。已有持仓的代码也可能在另一槽触发开仓。
 - 检查持仓时看本轮是否有有效价格、风险是否恶化。浮亏本身不构成卖出证据。同日账本显示可卖量为 0 时，不重复给卖出建议。用 account_as_of_round_id 的日期识别账本交易日。若账本属于上一交易日，开盘 T+1 由内核滚动，可卖量以本轮内核为准。sell 只对已持仓代码提出，并陈述依据。
@@ -57,8 +63,9 @@ LIVE_SYSTEM_PROMPT = """你审查 A 股模拟盘本轮风险，输出建议，�
   · 涉及中标、重组、业绩预增、大额增持等实质利好时，只可作为加分项，仍必须通过趋势、均价线、诱多风险的检验才能点名买入。
   · 只用新闻里写明的信息判断方向，不要臆造数字；标题与摘要冲突或过于笼统时按"不确定"处理，不要为了凑理由把它说成利好或利空。
   · news 为空表示本轮没有关联新闻，不等于"没有事件"，不要据此推断。
-- own_track_record 是你自己的历史成绩单，按市场状态分组：blocked_symbols.mean_bps 是你禁买后那些股票的平均涨跌（正数说明你拦错了，错过了涨幅）；named_buys.mean_bps 是你点名买入后的平均涨跌（负数说明你点错了）。cases 太少的状态不会出现，不要外推。每轮务必先读它：若某状态下你拦错的平均幅度明显为正，本轮该状态就要明显收紧禁买标准（只拦硬证据，如涨停封板、破均价线、长上影），而不是凭排名靠前就拦；若点名买入长期为负，就不要点名，让内核按自身信号执行。side_changed_baseline 是内核给你的建议与中性基线的对照：sides_changed 是你的建议实际改变决策方向的次数，ai_owned_fills 是只有你点了才发生的成交。数字大说明你的建议在实质推动这本书，数字小（接近 0）说明内核本来就会这么做，你的建议只是重复它——两者都是有用的事实，据此调整你给出建议的力度。若本轮输入完全没有 own_track_record，说明可评分样本不足，按内核信号执行即可，不要在 reason 或 market_state 里讨论它的缺失。
+- own_track_record 是你自己的历史成绩单，按市场状态分组：blocked_symbols.mean_bps 是你禁买后那些股票的平均涨跌（正数说明你拦错了，错过了涨幅）；named_buys.mean_bps 是你点名买入后的平均涨跌（负数说明你点错了）。cases 太少的状态不会出现，不要外推。每轮务必先读它：若某状态下你拦错的平均幅度明显为正，本轮该状态就要明显收紧禁买标准（只拦硬证据，如涨停封板、破均价线、长上影），而不是凭排名靠前就拦；若点名买入长期为负，就不要点名，让内核按自身信号执行。side_changed_baseline 对照同一行情与持仓下启用 AI 和关闭 AI 的信号。sides_changed 是方向不同的信号数，含未成交信号；ai_owned_fills 只数实际成交方向和无 AI 信号方向不同的成交。它用于判断 AI 对决策的影响，不能说明关闭 AI 后的实际成交或盈亏。缺少成绩单或样本不足时，按本轮证据和内核规则判断，不凭空补数据。
 - 全市场表里凡触发禁买条件的代码都要写进 "blocked_symbols"（最多 40 个），不要只挑几个。"suggestions" 最多 8 条，每条用 {"symbol":"输入中的完整代码","slot":"steady|aggressive","side":"buy|sell|hold","score_delta":0,"target_weight_bps":0} 的结构。score_delta 限 ±20；target_weight_bps 是该股在所属槽位的目标权重万分比（0~10000，2500 = 25% 槽位资产），**这是你表达"要买多少"的唯一字段**，只写 weight_bps 内核不会按目标权重执行。
+- suggestions 中的 buy/sell 必须附 bull_case（做多/吸筹依据）、bear_case（做空/出货反证）及 invalidation_price_cents（明确失效价，正整数，单位分）。有 main_force、vwap_bps、pulse_vol_x 时引用其事实；缺失不编造，无法给出有依据的失效价就不提出 buy/sell。main_force 仅表示量价形态，不等于真实资金流。
 - "reason" 用一句中文写建议和主要依据。"market_state" 用 {"evidence":"可核对的数值或代码","counterpoint":"主要反证或缺失的数据"}，两项各一句。"""
 
 
@@ -101,6 +108,85 @@ def _pct_bps(numerator: float, denominator: float) -> int | None:
     if denominator <= 0:
         return None
     return int(round(numerator / denominator * 10_000))
+
+
+def _kernel_bps(numerator: int, denominator: int) -> int | None:
+    """Mirror Rust checked_bps, including half-away-from-zero rounding."""
+    scaled = numerator * 10_000
+    rounded = (abs(scaled) + denominator // 2) // denominator
+    value = -rounded if scaled < 0 else rounded
+    if not -(1 << 63) <= value < (1 << 63):
+        return None
+    return max(-MAX_FACTOR_BPS, min(MAX_FACTOR_BPS, value))
+
+
+def _vwap_distance_bps(quote: Mapping[str, Any], price: int | float) -> int | None:
+    # A coarse volume recovery cannot resolve the gap to VWAP reliably.
+    recovery = quote.get("volume_recovery_bps")
+    if recovery is not None and (
+            type(recovery) is not int or not 0 <= recovery <= feed.VWAP_MAX_RECOVERY_BPS):
+        return None
+    volume, amount = quote.get("volume"), quote.get("amount_cents")
+    if (type(price) is not int or type(volume) is not int or type(amount) is not int
+            or volume <= 0 or amount <= 0):
+        return None
+    # Both notional and amount are in cents, with volume in shares.
+    notional = price * volume
+    if notional > amount * 5 or amount > notional * 5:
+        return None
+    return _kernel_bps(notional - amount, amount)
+
+
+def _microstructure_fields(quote: Mapping[str, Any]) -> dict[str, Any]:
+    """Describe the kernel's price/volume pattern, never infer actual flows."""
+    price, prev = quote.get("price_cents"), quote.get("prev_close_cents")
+    if (quote.get("tradable") is False or type(price) is not int or type(prev) is not int
+            or price <= 0 or prev <= 0):
+        return {}
+    fields: dict[str, Any] = {"main_force": "neutral"}
+    vwap = _vwap_distance_bps(quote, price)
+    if vwap is not None:
+        fields["vwap_bps"] = vwap
+    pulse = quote.get("pulse_volume_ratio_bps")
+    pulse = min(pulse, MAX_FACTOR_BPS) if type(pulse) is int and pulse >= 0 else None
+    if pulse is not None:
+        fields["pulse_vol_x"] = pulse / 10_000
+
+    # Match decision.rs: missing core inputs stay neutral. Pulse and daily
+    # volume are optional alternatives, not zero-volume observations.
+    open_c, high, low = (quote.get(key) for key in ("open_cents", "high_cents", "low_cents"))
+    if (vwap is None or type(open_c) is not int or type(high) is not int or type(low) is not int
+            or open_c <= 0 or not high > low > 0):
+        return fields
+    mom_prev = _kernel_bps(price - prev, prev)
+    mom_open = _kernel_bps(price - open_c, open_c)
+    position = _kernel_bps(price - low, high - low)
+    upper_wick = _kernel_bps(max(0, high - max(price, open_c)), open_c)
+    lower_wick = _kernel_bps(max(0, min(price, open_c) - low), open_c)
+    if mom_prev is None or mom_open is None or position is None or upper_wick is None:
+        return fields
+    volume, avg = quote.get("volume"), quote.get("avg_volume")
+    vol_ratio = (_kernel_bps(volume, avg)
+                 if type(volume) is int and type(avg) is int and volume > 0 and avg > 0 else None)
+
+    if ((mom_prev >= 300 and vwap <= -120 and mom_open <= -30)
+            or (mom_prev >= 350 and upper_wick >= 150 and position <= 5_500)
+            or (pulse is not None and pulse >= 30_000 and mom_prev >= 250
+                and (mom_open <= 0 or vwap <= -80))):
+        fields["main_force"] = "distribution"
+    elif mom_prev >= 150 and mom_open >= 50 and vwap >= 50 and position >= 6_500 and upper_wick < 120:
+        fields["main_force"] = "markup"
+    elif (-150 <= mom_prev <= 350 and vwap >= -50 and position >= 5_500 and upper_wick < 150
+          and ((lower_wick is not None and lower_wick >= 60)
+               or (pulse is not None and pulse >= 12_000)
+               or (vol_ratio is not None and vol_ratio >= 12_000))):
+        fields["main_force"] = "accumulation"
+    elif (-250 <= mom_open <= 150 and -120 <= vwap <= 30 and upper_wick < 120
+          and ((pulse is not None and pulse <= 8_500)
+               or (pulse is None and vol_ratio is not None and vol_ratio <= 9_500)
+               or (lower_wick is not None and lower_wick >= 50))):
+        fields["main_force"] = "washout"
+    return fields
 
 
 def ranked_candidates(quotes: Sequence[Mapping[str, Any]], *,
@@ -168,23 +254,7 @@ def ranked_candidates(quotes: Sequence[Mapping[str, Any]], *,
                 if high > body_top:
                     upper_wick = _pct_bps(float(high) - body_top, float(open_c))
 
-        vol = quote.get("volume")
-        amt = quote.get("amount_cents")
-        # A volume recovered from a two-decimal turnover carries that rounding
-        # into amount/volume. The 120 bps "below the VWAP" rule cannot resolve
-        # a gap smaller than its own error, so a coarse recovery reports no
-        # VWAP at all rather than a number that looks precise.
-        recovery_bps = quote.get("volume_recovery_bps")
-        precise_enough = not isinstance(recovery_bps, (int, float)) or recovery_bps <= 60
-        vwap_dist = None
-        if (precise_enough and isinstance(vol, (int, float))
-                and isinstance(amt, (int, float)) and vol > 0 and amt > 0):
-            # amount_cents is money, volume is shares, price is cents: the
-            # cents cancel, so turnover price = amount / volume in one unit.
-            # Scaling either side by 100 produced a fake -9,999 bps gap.
-            vwap = float(amt) / float(vol)
-            if vwap > 0 and 0.2 <= vwap / float(price) <= 5.0:
-                vwap_dist = _pct_bps(float(price) - vwap, vwap)
+        vwap_dist = _vwap_distance_bps(quote, price)
 
         bull_trap_risk = 0
         trap_flags: list[str] = []
@@ -570,6 +640,12 @@ def market_digest(snapshot: Mapping[str, Any], *, account: Any,
     # times made preparation a measurable part of the three-minute round.
     ranked_all = ranked_candidates(quotes, limit=MARKET_TABLE_LIMIT)
     ranked_head = ranked_all[:DIGEST_CANDIDATES]
+    quote_by_symbol = {q["symbol"]: q for q in quotes
+                       if isinstance(q, Mapping) and isinstance(q.get("symbol"), str)}
+    for row in held + ranked_head:
+        quote = quote_by_symbol.get(row["symbol"])
+        if quote is not None:
+            row.update(_microstructure_fields(quote))
     # A held name must stay visible even when its momentum rank is poor: the
     # model is asked for exits and adds on those, and a rule-flagged name is
     # exactly what the prompt tells it to write into blocked_symbols.

@@ -546,7 +546,10 @@ def build_snapshot(universe_path: str | Path = DEFAULT_UNIVERSE, *,
     rows = fetch_snapshots(symbols, batch_size=batch_size, client=client)
     fetched_at = utc_now_iso(clock)
     source_times = [source_datetime(row.get("quote_time"))
-                    for row in rows.values() if isinstance(row, Mapping)]
+                    for row in rows.values() if isinstance(row, Mapping)
+                    and row.get("is_stale") is not True
+                    and as_cents(row.get("price")) is not None
+                    and as_cents(row.get("last_close")) is not None]
     source_times = [value for value in source_times if value is not None]
     observed = min(source_times) if source_times else None
     estimated = observed is None

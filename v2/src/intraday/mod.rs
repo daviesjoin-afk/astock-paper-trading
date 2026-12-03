@@ -175,6 +175,10 @@ pub struct Quote {
     /// No value means the volume-ratio factor is omitted, not zero.
     #[serde(default)]
     pub avg_volume: Option<i64>,
+    /// Latest 3-minute volume versus the rolling average of prior positive
+    /// increments (10_000 = 1.0x). Absent while history is insufficient.
+    #[serde(default)]
+    pub pulse_volume_ratio_bps: Option<i64>,
     /// How precisely a volume recovered from a two-decimal turnover pins down
     /// the implied VWAP, in bps. Sent by the feed, never used for sizing: it
     /// exists so the VWAP consumer can withhold a number whose own rounding
@@ -623,7 +627,7 @@ pub fn compute_market_sentiment(
 
     let score = (50 + breadth_term + tail_term + limit_term - fade_penalty).clamp(0, 100);
     let (label, mut posture, mut max_exp) = if score < 25 {
-        ("情绪冰点", "亏钱效应显著，严控新开仓，防守控仓 ≤50%", 5_000)
+        ("情绪冰点", "亏钱效应显著，严控新开仓，防守控仓 ≤35%", 3_500)
     } else if score < 42 {
         ("情绪偏冷", "市场分化偏弱，仅保留低位高确定性标的，控仓 ≤65%", 6_500)
     } else if score < 60 {

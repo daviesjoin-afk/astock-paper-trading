@@ -8,15 +8,15 @@ order filter. The two scheduling skips are: outside configured session hours, an
 an empty quote snapshot. Everything else, including AI advice validation,
 clamping and fail-closed risk gates, belongs to ``/v2/live/round`` in Rust.
 
-The system clock only decides when to poll and when to stop. The trading day and
-the round timestamp come from the market data source's ``quote_time``; when that
-time is absent it is explicitly marked estimated by the feed and never presented
-as a source observation.
+The trading day comes from the quote timestamp. The same-day capture time
+identifies the scheduler round while the source observation time is retained
+separately for freshness checks.
 """
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, deque
+from dataclasses import dataclass
 from datetime import datetime, time as time_cls, timedelta, timezone
 import json
 import math
@@ -39,13 +39,14 @@ from live_ai import (
     attach_news,
     attach_resident_memory,
     attach_track_record,
-    DIGEST_CANDIDATES, DIGEST_POSITIONS, LIVE_SYSTEM_PROMPT, RECENT_TRADES,
+    DIGEST_CANDIDATES, DIGEST_POSITIONS, LIVE_SYSTEM_PROMPT, MAX_FACTOR_BPS, RECENT_TRADES,
     Log, _parse_model_json, held_positions, json_line, market_digest,
     ranked_candidates, raw_advice,
 )
 
 DEFAULT_API = "http://127.0.0.1:8765"
 DEFAULT_INTERVAL = 180
+PULSE_VOLUME_WINDOW = 5
 DEFAULT_CLOSE = "15:00"
 DEFAULT_TIMEZONE = "Asia/Shanghai"
 DEFAULT_LOG_PATH = (Path(__file__).resolve().parent.parent
@@ -244,14 +245,18 @@ class Kernel:
 # ---- Round identity and response reporting -------------------------------
 
 def round_identity(snapshot: Mapping[str, Any]) -> tuple[str, str]:
-    """``(round_id, trading_day)`` derived from the data-source quote_time."""
+    """Use the capture clock for the round and the quote clock for its day."""
     text = snapshot.get("quote_time")
     parsed = feed.source_datetime(text)
     if parsed is None:
         raise LoopError(f"quote_time cannot name a trading day: {text!r}")
     local = parsed.astimezone(feed.SHANGHAI)
+    fetched = feed.source_datetime(snapshot.get("fetched_at"))
+    capture = fetched.astimezone(feed.SHANGHAI) if fetched is not None else local
+    if capture.date() != local.date():
+        capture = local
     day = local.date().isoformat()
-    return f"{day}-{local:%H%M%S}", day
+    return f"{day}-{capture:%H%M%S}", day
 
 
 MAX_QUOTE_AGE = timedelta(minutes=10)
@@ -280,8 +285,7 @@ def require_fresh_quote(snapshot: Mapping[str, Any], *,
 
     * **When was this snapshot taken?** `fetched_at` is our own clock at fetch
       time; `quote_time` is the *source's* own observation time when the source
-      supplies one. `tencent_quote` does not — it returns prices with no
-      timestamp at all — so `quote_time` there is our fetch clock, flagged
+      supplies one. When no usable source time exists, the feed flags
       `quote_time_estimated`. That flag means "unverified provenance", not
       "stale": refusing every such round stalled the whole scheduler for a
       session, which is the opposite of fail-closed.
@@ -374,6 +378,52 @@ def equity_cents(value: Any) -> int | None:
 
 # ---- One round and the resident loop --------------------------------------
 
+def advice_market_state(
+    account: Any, quotes: Sequence[Any],
+) -> tuple[dict[str, int | None], int | None]:
+    """Use this round's prices, not just the last committed account mark."""
+    positions = account.get("positions") if isinstance(account, Mapping) else None
+    if not isinstance(positions, list):
+        return {}, equity_cents(account)
+    positions = [position for position in positions if isinstance(position, Mapping)
+                 and isinstance(position.get("symbol"), str) and position["symbol"]]
+    symbols = {position["symbol"] for position in positions}
+    current_prices = {quote["symbol"]: quote["price_cents"] for quote in quotes
+                      if isinstance(quote, Mapping) and isinstance(quote.get("symbol"), str)
+                      and quote["symbol"] in symbols and quote.get("tradable") is not False
+                      and type(quote.get("price_cents")) is int and quote["price_cents"] > 0}
+    cash = account.get("cash_cents")
+    marked_equity = cash if type(cash) is int else None
+    holding_prices = {}
+    for position in positions:
+        symbol = position["symbol"]
+        last_price = position.get("last_price_cents")
+        price = current_prices.get(symbol)
+        if price is None and type(last_price) is int and last_price > 0:
+            price = last_price
+        holding_prices[symbol] = price
+        quantity = position.get("quantity")
+        if marked_equity is not None:
+            if price is None or type(quantity) is not int or quantity <= 0:
+                marked_equity = None
+            else:
+                marked_equity += quantity * price
+    return holding_prices, marked_equity if marked_equity is not None else equity_cents(account)
+
+
+def moved_by_bps(now: int | None, baseline: int | None, bps: int) -> bool:
+    return (now is not None and baseline is not None and baseline > 0
+            and abs(now - baseline) * 10_000 >= bps * baseline)
+
+
+@dataclass(frozen=True)
+class CachedAdvice:
+    advice: Mapping[str, Any]
+    round_number: int
+    holding_prices: dict[str, int | None]
+    equity: int | None
+
+
 class RoundState:
     """Transport bookkeeping for the day's observed rounds and equity."""
 
@@ -383,6 +433,11 @@ class RoundState:
         self.equities: list[int] = []
         self.start_equity: int | None = None
         self.last_equity: int | None = None
+        self.last_round_trades = 0
+        self.ai_cache: CachedAdvice | None = None
+        self.previous_volumes: dict[str, int] = {}
+        self.pulse_deltas: dict[str, deque[int]] = {}
+        self.pulse_slot: int | None = None
         self.evolved: set[str] = set()
 
     def start_day(self, day: str) -> None:
@@ -392,10 +447,39 @@ class RoundState:
             self.equities = []
             self.start_equity = None
             self.last_equity = None
+            self.last_round_trades = 0
+            self.ai_cache = None
+            self.previous_volumes.clear()
+            self.pulse_deltas.clear()
+            self.pulse_slot = None
+
+    def ai_refresh_trigger(self, cadence: int, now: datetime,
+                           holding_prices: dict[str, int | None],
+                           equity: int | None) -> str | None:
+        cached = self.ai_cache
+        if cached is None:
+            return "initial"
+        if len(self.round_ids) + 1 - cached.round_number >= cadence:
+            return "cadence"
+        wall = time_cls(now.hour, now.minute)
+        if MORNING_OPEN <= wall <= time_cls(9, 45) or time_cls(14, 40) <= wall <= AFTERNOON_CLOSE:
+            return "session_window"
+        if self.last_round_trades > 0:
+            return "post_trade"
+        if holding_prices.keys() != cached.holding_prices.keys():
+            return "holdings_changed"
+        if any(moved_by_bps(price, cached.holding_prices[symbol], 150)
+               for symbol, price in holding_prices.items()):
+            return "price_move"
+        if moved_by_bps(equity, cached.equity, 80):
+            return "equity_move"
+        return None
 
     def record(self, round_id: str, response: Any) -> None:
         if round_id not in self.round_ids:
             self.round_ids.append(round_id)
+        trades = response.get("trades") if isinstance(response, Mapping) else None
+        self.last_round_trades = len(trades) if isinstance(trades, list) else 0
         value = equity_cents(response.get("equity") if isinstance(response, Mapping) else None)
         if value is not None:
             self.equities.append(value)
@@ -420,6 +504,36 @@ class RoundState:
             "max_drawdown_bps": max_drawdown,
             "source": "posted_round_responses",
         }
+
+
+def compute_pulse_volume_ratios(
+    quotes: Sequence[Mapping[str, Any]], state: RoundState,
+) -> tuple[list[Mapping[str, Any]], dict[str, int], dict[str, deque[int]]]:
+    """Return enriched quotes and the next volume state without mutating inputs."""
+    enriched = []
+    next_volumes: dict[str, int] = {}
+    next_deltas = state.pulse_deltas.copy()
+    for quote in quotes:
+        if not isinstance(quote, Mapping):
+            enriched.append(quote)
+            continue
+        row = dict(quote)
+        row.pop("pulse_volume_ratio_bps", None)
+        symbol, volume = row.get("symbol"), row.get("volume")
+        if isinstance(symbol, str) and symbol and type(volume) is int and volume >= 0:
+            next_volumes[symbol] = volume
+            previous = state.previous_volumes.get(symbol)
+            if previous is not None and volume > previous:
+                delta = volume - previous
+                history = deque(state.pulse_deltas.get(symbol, ()), maxlen=PULSE_VOLUME_WINDOW)
+                if len(history) >= 2:
+                    # Compare with earlier positive intervals, excluding this delta.
+                    ratio = round(delta * 10_000 * len(history) / sum(history))
+                    row["pulse_volume_ratio_bps"] = max(0, min(MAX_FACTOR_BPS, ratio))
+                history.append(delta)
+                next_deltas[symbol] = history
+        enriched.append(row)
+    return enriched, next_volumes, next_deltas
 
 
 ROUND_POST_ATTEMPTS = 2
@@ -502,13 +616,22 @@ def run_round(*, config: "Config", kernel: Kernel, log: Log,
                  quote_time=snapshot.get("quote_time"))
         return False
     try:
-        require_fresh_quote(snapshot)
+        observed_at = require_fresh_quote(snapshot)
         round_id, day = round_identity(snapshot)
     except LoopError as error:
         log.emit("round_skipped", reason=str(error),
                  quote_time=snapshot.get("quote_time"))
         return False
     state.start_day(day)
+    # Cumulative volume across a skipped slot or the lunch break is not a
+    # three-minute interval. Re-anchor the baseline without adding a delta.
+    pulse_slot = (int(observed_at.timestamp()) // DEFAULT_INTERVAL
+                  if config.interval == DEFAULT_INTERVAL else None)
+    if state.pulse_slot is None or pulse_slot != state.pulse_slot + 1:
+        state.previous_volumes.clear()
+    quotes, state.previous_volumes, state.pulse_deltas = compute_pulse_volume_ratios(quotes, state)
+    state.pulse_slot = pulse_slot
+    snapshot = {**snapshot, "quotes": quotes}
     # The track record and resident facts are functions of the last settled
     # sessions, so they must be re-measured at the session boundary instead of
     # being frozen at process start.
@@ -523,13 +646,16 @@ def run_round(*, config: "Config", kernel: Kernel, log: Log,
     prep_ms = None
     ai_ms = 0
     ai_source = "disabled" if not config.ai_on else "none"
+    ai_reused = False
+    ai_trigger = None
     ai_attempts = 0
     fallback_budget_ms = None
     fallback_budget_exhausted = False
     completion_tokens = None
     reasoning_tokens = None
+    holding_prices, marked_equity = {}, None
     if config.ai_on:
-        account = trades = None
+        account = None
         try:
             account = kernel.get("/v2/live/account")
         except Exception as error:  # noqa: BLE001 - digest state is optional
@@ -540,6 +666,23 @@ def run_round(*, config: "Config", kernel: Kernel, log: Log,
                 log.emit("round_skipped", round_id=round_id,
                          reason=f"kernel_unreachable: {type(error).__name__}")
                 return False
+        if config.ai_cadence > 1:
+            holding_prices, marked_equity = advice_market_state(account, quotes)
+            ai_trigger = state.ai_refresh_trigger(
+                config.ai_cadence, local_now(config.clock, feed.SHANGHAI),
+                holding_prices, marked_equity)
+            if ai_trigger is None and state.ai_cache is not None:
+                advice = state.ai_cache.advice
+                ai_source, ai_reused = "cached", True
+            else:
+                # A failed refresh must not make pre-event advice usable again.
+                state.ai_cache = None
+            mark("cadence")
+        else:
+            ai_trigger = "cadence" if state.round_ids else "initial"
+
+    if config.ai_on and not ai_reused:
+        trades = None
         try:
             trades = kernel.get("/v2/live/trades")
         except Exception as error:  # noqa: BLE001 - digest state is optional
@@ -687,6 +830,8 @@ def run_round(*, config: "Config", kernel: Kernel, log: Log,
         "prep_stage_ms": stage_ms or None,
         "ai_ms": ai_ms,
         "ai_source": ai_source,
+        "ai_reused": ai_reused,
+        "ai_trigger": ai_trigger,
         "attempts": ai_attempts,
         "fallback_budget_ms": fallback_budget_ms,
         "fallback_budget_exhausted": fallback_budget_exhausted,
@@ -754,13 +899,22 @@ def run_round(*, config: "Config", kernel: Kernel, log: Log,
                  **failure_observation)
         return False
     state.record(round_id, response)
+    fields = round_log_fields(response)
+    if config.ai_on and config.ai_cadence > 1:
+        # Only the Rust kernel decides whether the raw advice was valid.
+        if fields["ai"]["ok"] is not True:
+            state.ai_cache = None
+        elif not ai_reused and isinstance(advice, Mapping) and advice:
+            row = response.get("round")
+            if not isinstance(row, Mapping) or row.get("idempotent") is not True:
+                state.ai_cache = CachedAdvice(advice, len(state.round_ids), holding_prices, marked_equity)
     log.emit("round", round_id=round_id, quote_time=payload["quote_time"],
              quote_time_estimated=bool(snapshot.get("quote_time_estimated")),
              history_status=(snapshot.get("history") or {}).get("status"),
              sample_count=len(quotes), advice=advice is not None,
              post_attempts=post_attempts, request_bytes=request_bytes,
              **ai_observation,
-             **round_log_fields(response))
+             **fields)
     return True
 
 
@@ -803,11 +957,13 @@ class Config:
                  resident_memory: str | None = None,
                  ledger_db: str | None = None,
                  memory_root: str | None = None,
-                 calendar: MarketCalendar | None = None):
+                 calendar: MarketCalendar | None = None,
+                 ai_cadence: int = 1):
         self.calendar = calendar
         self.api, self.universe, self.history_db = api, universe, history_db
         self.interval, self.close = interval, close
         self.ai_on, self.max_rounds, self.once = ai_on, max_rounds, once
+        self.ai_cadence = ai_cadence
         self.zone, self.llm_base = zone, llm_base
         self.llm_key, self.llm_model = llm_key, llm_model
         self.track_record = track_record
@@ -858,6 +1014,19 @@ def next_session_open(after: datetime, zone: ZoneInfo,
     return candidate
 
 
+def startup_slot_is_committed(kernel: Kernel, now: datetime, interval: int) -> bool:
+    latest = kernel.get("/v2/live/rounds?limit=1", timeout=4)
+    if not isinstance(latest, list):
+        raise LoopError("invalid latest-round response")
+    if not latest:
+        return False
+    row = latest[0]
+    stamp = feed.source_datetime(row.get("started_at")) if isinstance(row, Mapping) else None
+    if stamp is None:
+        raise LoopError("latest round has no valid capture time")
+    return stamp.timestamp() // interval == now.timestamp() // interval
+
+
 def run_loop(config: Config, *, log: Log | None = None) -> int:
     """Resident scheduler. Returns an exit code; all clocks can be injected."""
     log = log or Log(config.log_path)
@@ -865,6 +1034,7 @@ def run_loop(config: Config, *, log: Log | None = None) -> int:
     state = RoundState()
     rounds = 0
     waits = 0
+    check_startup_slot = not config.once
     last_idle_reason: str | None = None
     try:
         while True:
@@ -873,6 +1043,23 @@ def run_loop(config: Config, *, log: Log | None = None) -> int:
             if day_kind == "trading" and in_session(now, config.close):
                 last_idle_reason = None
                 waits = 0
+                if check_startup_slot:
+                    check_startup_slot = False
+                    try:
+                        covered = startup_slot_is_committed(kernel, now, config.interval)
+                    except (OSError, ValueError, LoopError) as error:
+                        log.emit("startup_round_check_failed", reason=type(error).__name__)
+                        wait_for_boundary = True
+                    else:
+                        wait_for_boundary = covered
+                        if covered:
+                            state.start_day(now.date().isoformat())
+                            log.emit("startup_slot_already_committed", local_time=now.isoformat())
+                    if wait_for_boundary:
+                        next_tick = now.timestamp() + seconds_to_next_boundary(now, config.interval)
+                        clock = local_now(config.clock, config.zone).timestamp()
+                        config.sleep(max(0, next_tick - clock))
+                        continue
                 if config.max_rounds is None or rounds < config.max_rounds:
                     posted = run_round(config=config, kernel=kernel, log=log, state=state)
                     if config.once:
@@ -950,6 +1137,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--interval", type=int, default=DEFAULT_INTERVAL)
     parser.add_argument("--close", default=DEFAULT_CLOSE)
     parser.add_argument("--ai", choices=("on", "off"), default="off")
+    parser.add_argument("--ai-cadence", type=int, default=3,
+                        help="refresh AI every N rounds or sooner on market/account events (default: 3)")
     parser.add_argument("--max-rounds", type=int, default=None)
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--timezone", default=DEFAULT_TIMEZONE)
@@ -1308,13 +1497,16 @@ def load_track_record(path: str | None) -> Mapping[str, Any] | None:
 def config_from_args(args: argparse.Namespace) -> Config:
     if args.interval <= 0:
         raise LoopError("--interval must be positive")
+    if args.ai_cadence < 1:
+        raise LoopError("--ai-cadence must be at least 1")
     if args.max_rounds is not None and args.max_rounds <= 0:
         raise LoopError("--max-rounds must be positive")
     card = load_track_record(args.ledger_db)
     return Config(
         api=args.api, universe=args.universe, history_db=args.history_db,
         interval=args.interval, close=parse_clock(args.close),
-        ai_on=args.ai == "on", max_rounds=args.max_rounds, once=args.once,
+        ai_on=args.ai == "on", ai_cadence=args.ai_cadence,
+        max_rounds=args.max_rounds, once=args.once,
         zone=load_zone(args.timezone),
         llm_base=os.environ.get("ASTOCK_LLM_BASE", feed.DEFAULT_LLM_BASE),
         llm_key=os.environ.get("ASTOCK_LLM_KEY", ""),

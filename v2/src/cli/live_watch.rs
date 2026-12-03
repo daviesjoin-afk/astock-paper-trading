@@ -3,7 +3,7 @@
 use super::LIVE_GRACE;
 use super::live_loop::{load_calendar, shanghai};
 use crate::domain::{CalendarDay, TradingCalendar};
-use chrono::{DateTime, FixedOffset, NaiveTime, SecondsFormat, Utc};
+use chrono::{DateTime, FixedOffset, NaiveTime, SecondsFormat, TimeDelta, Utc};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -162,6 +162,33 @@ const fn time(hour: u32, minute: u32) -> NaiveTime {
     NaiveTime::from_hms_opt(hour, minute, 0).unwrap()
 }
 
+fn slot_issues(
+    clock: NaiveTime,
+    rounds: &[(DateTime<FixedOffset>, Round)],
+) -> (Vec<String>, Vec<String>) {
+    let interval = TimeDelta::minutes(3);
+    let mut missing = Vec::new();
+    let mut duplicate = Vec::new();
+    for (open, close) in [(time(9, 30), time(11, 30)), (time(13, 0), time(15, 0))] {
+        let mut slot = open;
+        while slot < close && slot <= clock {
+            let end = slot + interval;
+            let count = rounds
+                .iter()
+                .filter(|(stamp, _)| (slot..end).contains(&stamp.time()))
+                .count();
+            if count == 0 && clock >= slot + LIVE_GRACE {
+                missing.push(slot.format("%H:%M").to_string());
+            }
+            if count > 1 {
+                duplicate.push(slot.format("%H:%M").to_string());
+            }
+            slot = end;
+        }
+    }
+    (missing, duplicate)
+}
+
 fn observe(
     calendar: &TradingCalendar,
     now: DateTime<FixedOffset>,
@@ -260,6 +287,15 @@ fn observe(
             _ => issues.push("close_proposal_count"),
         }
     }
+    let (missing, duplicate) = slot_issues(clock, &rounds);
+    if !missing.is_empty() {
+        issues.push("missing_round_slots");
+        report["missing_slots"] = json!(missing);
+    }
+    if !duplicate.is_empty() {
+        issues.push("duplicate_round_slots");
+        report["duplicate_slots"] = json!(duplicate);
+    }
     report["status"] = json!(if issues.is_empty() { "ok" } else { "alert" });
     report["issues"] = json!(issues);
     Ok(report)
@@ -311,12 +347,30 @@ mod tests {
             json!([]),
         );
         assert_eq!(calls, ["/v2/health", "/v2/live/rounds"]);
-        assert_eq!(
-            report,
-            json!({"status": "ok", "issues": [], "rounds_today": 2,
-            "latest_round": latest, "latest_quote_count": 5219, "latest_age_seconds": 60,
-            "simulated_fills_today": 2, "ai_accepted_today": 1})
-        );
+        assert_eq!(report["rounds_today"], 2);
+        assert_eq!(report["latest_round"], latest);
+        assert_eq!(report["latest_quote_count"], 5219);
+        assert_eq!(report["latest_age_seconds"], 60);
+        assert_eq!(report["simulated_fills_today"], 2);
+        assert_eq!(report["ai_accepted_today"], 1);
+    }
+
+    #[test]
+    fn counts_slots_instead_of_rounds_and_waits_for_the_grace_period() {
+        let rows = json!([
+            round("2026-11-20T09:30:05+08:00", 5219, true),
+            round("2026-11-20T09:32:55+08:00", 5219, true),
+            round("2026-11-20T09:36:02+08:00", 5219, true),
+        ]);
+        let (before, _) = fixture("2026-11-20T09:39:59+08:00", rows.clone(), json!([]));
+        assert!(before.get("missing_slots").is_none());
+        assert_eq!(before["duplicate_slots"], json!(["09:30"]));
+        let (after, _) = fixture("2026-11-20T09:40:00+08:00", rows, json!([]));
+        assert_eq!(after["rounds_today"], 3);
+        assert_eq!(after["missing_slots"], json!(["09:33"]));
+        assert_eq!(after["duplicate_slots"], json!(["09:30"]));
+        assert_eq!(after["issues"], json!(["missing_round_slots", "duplicate_round_slots"]));
+        assert_eq!(after["status"], "alert");
     }
 
     #[test]
@@ -336,13 +390,14 @@ mod tests {
             json!([
                 "latest_round_stale",
                 "quote_coverage_drop",
-                "ai_unavailable_three_rounds"
+                "ai_unavailable_three_rounds",
+                "missing_round_slots"
             ])
         );
         for (count, issues) in [
-            (90, json!([])),
-            (89, json!(["quote_coverage_drop"])),
-            (0, json!(["latest_round_without_quotes"])),
+            (90, json!(["missing_round_slots"])),
+            (89, json!(["quote_coverage_drop", "missing_round_slots"])),
+            (0, json!(["latest_round_without_quotes", "missing_round_slots"])),
         ] {
             let (report, _) = fixture(
                 "2026-11-20T14:10:00+08:00",
@@ -411,7 +466,8 @@ mod tests {
                 calls,
                 ["/v2/health", "/v2/live/rounds", "/v2/live/evolution"]
             );
-            assert_eq!(report["issues"], issues);
+            assert_eq!(report["issues"].as_array().unwrap().split_last(),
+                Some((&json!("missing_round_slots"), issues.as_array().unwrap().as_slice())));
             assert_eq!(report["latest_age_seconds"], 1020);
         }
     }

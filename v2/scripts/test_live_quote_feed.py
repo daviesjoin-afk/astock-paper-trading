@@ -157,15 +157,16 @@ class LiveQuoteFeedTests(unittest.TestCase):
             self.assertNotIn("is_stale", quote)
 
     def test_upstream_stale_row_preserves_metadata_but_cannot_trade(self):
-        results = {ALL_CODES: {"sh600000": row(is_stale=True),
+        results = {ALL_CODES: {"sh600000": row(is_stale=True, quote_time="2026-11-12 15:00:00"),
                                "sz000001": row(is_stale=False),
-                               "bj920001": row()}}
+                               "bj920001": row(last_close=0, quote_time="2026-11-13 15:00:00")}}
         payload, _ = self.snapshot(results)
-        stale, trading, unflagged = payload["quotes"]
+        stale, trading = payload["quotes"]
         self.assertEqual(stale["name"], "示例")
         self.assertIs(stale["tradable"], False)
         self.assertIs(trading["tradable"], True)
-        self.assertIs(unflagged["tradable"], True)
+        self.assertEqual(payload["quote_time"], "2026-11-14T10:03:00+08:00")
+        self.assertNotIn("quote_time_estimated", payload)
 
     def test_missing_price_is_skipped_and_never_replaced_by_prev_close(self):
         results = {ALL_CODES: {

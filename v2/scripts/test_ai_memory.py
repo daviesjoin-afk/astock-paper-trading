@@ -76,6 +76,30 @@ def close_round(db, day, regime="risk_off"):
 
 
 class TrackRecordTests(unittest.TestCase):
+    def test_ai_owned_fills_only_count_changed_signal_sides(self):
+        with tempfile.TemporaryDirectory() as tmp, ledger(Path(tmp)) as db:
+            day = "2026-11-20"
+            round_id = f"{day}-103000"
+            observe(db, round_id, "risk_off", [])
+            quote(db, round_id, "600000.SH", 1000)
+            quote(db, close_round(db, day), "600000.SH", 1000)
+            baseline = {
+                "compared": 10,
+                "side_changed": 3,
+                "fills": [
+                    {"side": "buy", "without_ai": "buy"},
+                    {"side": "sell", "without_ai": "hold"},
+                    {"side": "buy", "without_ai": "blocked"},
+                    {"side": "sell"},
+                ],
+            }
+            db.execute("UPDATE ai_observation SET application_json=? WHERE round_id=?", (
+                json.dumps({"accepted": True, "signal_baseline": baseline}), round_id,
+            ))
+            comparison = ai_memory.collect(db)["side_changed_baseline"]
+            self.assertEqual(comparison["sides_changed"], 3)
+            self.assertEqual(comparison["ai_owned_fills"], 2)
+
     def test_a_block_that_later_rose_is_recorded_as_a_cost(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -142,6 +166,169 @@ class TrackRecordTests(unittest.TestCase):
         live_ai.attach_track_record(
             digest, {"sessions": 0, "skipped_sessions": 7, "by_regime": {}})
         self.assertNotIn("own_track_record", digest)
+
+
+class TradePostMortemTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.db = make_db(Path(self.tmp.name))
+        self.addCleanup(self.db.close)
+        self.db.executescript("""
+            CREATE TABLE trade(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, round_id TEXT NOT NULL,
+                slot TEXT NOT NULL, symbol TEXT NOT NULL, side TEXT NOT NULL,
+                price_cents INTEGER NOT NULL, reason TEXT NOT NULL,
+                UNIQUE(round_id, slot, symbol, side));
+            CREATE TABLE decision(
+                round_id TEXT NOT NULL, slot TEXT NOT NULL, symbol TEXT NOT NULL,
+                factors_json TEXT NOT NULL, score INTEGER NOT NULL,
+                threshold INTEGER NOT NULL, side TEXT NOT NULL,
+                blocked_reason TEXT, ai_bias INTEGER NOT NULL,
+                ai_confidence INTEGER NOT NULL, ai_applied INTEGER NOT NULL,
+                note TEXT NOT NULL, created_at TEXT NOT NULL,
+                PRIMARY KEY(round_id, slot, symbol));
+        """)
+
+    def day(self, day, close_price=1000, *, closed=True):
+        db = self.db
+        rid = day + "-145700"
+        db.execute("INSERT INTO round VALUES(?,?,?)", (rid, "mixed",
+                   CLOSE_STAMP if closed else "2026-11-20T10:30:00+08:00"))
+        quote(db, rid, "600000.SH", close_price)
+        return rid
+
+    def trade(self, day, side, reason, state=None, *, slot="steady", price=1000):
+        db = self.db
+        rid = day + "-103000"
+        db.execute("INSERT OR IGNORE INTO round VALUES(?,?,?)", (rid, "mixed", INTRADAY_STAMP))
+        db.execute("INSERT OR IGNORE INTO quote_snapshot VALUES(?,?,?,?)",
+                   (rid, "600000.SH", price, None))
+        db.execute("INSERT INTO trade(round_id,slot,symbol,side,price_cents,reason) "
+                   "VALUES(?,?,?,?,?,?)", (rid, slot, "600000.SH", side, price, reason))
+        # Ledgers persist closing rounds after intraday rounds. Build the same
+        # row order so the observer's 'last persisted round' close guard applies.
+        close_rows = db.execute(
+            "SELECT round_id, regime, finished_at FROM round "
+            "WHERE round_id GLOB '*-145700'").fetchall()
+        for close in close_rows:
+            db.execute("DELETE FROM round WHERE round_id=?", (close["round_id"],))
+            db.execute("INSERT INTO round VALUES(?,?,?)", tuple(close))
+        if state is not None:
+            db.execute("INSERT INTO decision VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       (rid, slot, "600000.SH", json.dumps({"main_force_state": state}),
+                        80, 100, side, None, 0, 80, 0, "", "2026-11-20T10:30:00+08:00"))
+
+    def test_buy_tags_and_t_plus_one_preferred_to_same_day_close(self):
+        self.day("2026-11-20", 800)
+        self.day("2026-11-23", 900)
+        self.trade("2026-11-20", "buy", "rule_buy", "distribution", slot="a")
+        self.trade("2026-11-20", "buy", "rule_buy", "accumulation", slot="b")
+        self.trade("2026-11-20", "buy", "rule_buy", {}, slot="c")
+        self.db.commit()
+        rows = {r["slot"]: r for r in ai_memory.collect(self.db)["trades"]}
+        self.assertEqual(rows["a"]["post_mortem"], "bought_distribution_top")
+        self.assertEqual(rows["a"]["reference_day"], "2026-11-23")
+        self.assertEqual(rows["a"]["post_move_bps"], -1000)
+        self.assertEqual(rows["b"]["post_mortem"], "bought_distribution_top")
+        self.assertEqual(rows["b"]["main_force_state"], "accumulation")
+        self.assertEqual(rows["c"]["main_force_state"], "unknown")
+
+    def test_all_sell_tags_and_same_session_fallback(self):
+        self.day("2026-11-20", 1030)
+        for slot, reason in (("a", "ai_force_sell"), ("b", "score_exit"),
+                             ("c", "rotation"), ("d", "hard_stop"),
+                             ("e", "partial_take_profit")):
+            self.trade("2026-11-20", "sell", reason, "washout", slot=slot)
+        self.trade("2026-11-20", "sell", "hard_stop", "washout", slot="f")
+        self.db.commit()
+        rows = {r["slot"]: r for r in ai_memory.collect(self.db)["trades"]}
+        for slot in "abc":
+            self.assertEqual(rows[slot]["post_mortem"], "sold_washout_bottom")
+        self.assertEqual(rows["d"]["post_mortem"], "normal_exit")
+        self.assertEqual(rows["e"]["post_mortem"], "locked_profit")
+        self.assertEqual(rows["f"]["post_mortem"], "normal_exit")
+        self.assertEqual(rows["a"]["reference_window"], "same_session_close")
+        self.assertEqual(rows["a"]["reference_day"], "2026-11-20")
+
+    def test_good_risk_cut_and_missing_prices_do_not_invent_moves(self):
+        self.day("2026-11-20", 800)
+        self.trade("2026-11-20", "sell", "stop_loss", "neutral")
+        self.db.execute("DELETE FROM quote_snapshot WHERE round_id LIKE '%-145600'")
+        self.db.commit()
+        rows = ai_memory.collect(self.db)["trades"]
+        self.assertEqual(rows[0]["post_mortem"], "good_risk_cut")
+        self.db.execute("INSERT INTO trade(round_id,slot,symbol,side,price_cents,reason) "
+                        "VALUES(?,?,?,?,?,?)", ("2026-11-20-103000", "missing", "000001.SZ",
+                                              "buy", 1000, "rule_buy"))
+        self.db.commit()
+        rows = ai_memory.collect(self.db)["trades"]
+        missing = next(r for r in rows if r["slot"] == "missing")
+        self.assertIsNone(missing["post_move_bps"])
+        self.assertEqual(missing["post_mortem"], "normal_entry")
+        self.assertEqual(missing["reference_window"], "no_close_available")
+
+    def test_unclosed_and_skipped_sessions_never_supply_a_reference(self):
+        self.day("2026-11-20", 800)
+        self.day("2026-11-23", 900, closed=False)
+        self.trade("2026-11-20", "buy", "rule_buy", "accumulation")
+        self.db.commit()
+        memory = ai_memory.collect(self.db)
+        self.assertEqual(memory["trades"][0]["reference_day"], "2026-11-20")
+        self.assertEqual(memory["trades"][0]["post_move_bps"], -2000)
+
+    def test_scorecard_groups_by_main_force_without_changing_existing_fields(self):
+        self.day("2026-11-20", 980)
+        self.trade("2026-11-20", "buy", "rule_buy", "distribution", slot="a")
+        self.trade("2026-11-20", "sell", "hard_stop", "washout", slot="b")
+        self.trade("2026-11-20", "sell", "stop_loss", "neutral", slot="c")
+        self.trade("2026-11-20", "buy", "rule_buy", None, slot="d")
+        self.db.commit()
+        memory = ai_memory.collect(self.db)
+        card = ai_memory.scorecard(memory)
+        self.assertEqual(set(memory) - {"trades"}, {
+            "days", "blocked", "buys", "rounds", "skipped_sessions", "baseline",
+            "side_changed_baseline"})
+        group = card["by_main_force"]
+        self.assertEqual(group["distribution"]["trades"], 1)
+        self.assertEqual(group["distribution"]["buys"], 1)
+        self.assertEqual(group["distribution"]["mean_post_move_bps"], -200)
+        self.assertEqual(group["washout"]["sells"], 1)
+        self.assertEqual(group["washout"]["post_mortem_counts"], {"good_risk_cut": 1})
+        self.assertEqual(group["neutral"]["post_mortem_counts"], {"good_risk_cut": 1})
+        self.assertEqual(group["unknown"]["buys"], 1)
+        self.assertIn("by_regime", card)
+        self.assertNotIn("by_main_force", ai_memory.scorecard({**memory, "trades": []}))
+
+    def test_scorecard_separates_buy_and_sell_post_move_means(self):
+        trades = [{"main_force_state": state, "side": side, "post_move_bps": move,
+                   "post_mortem": "normal_entry" if side == "buy" else "normal_exit"}
+                  for state, side, move in (
+                      ("markup", "buy", 201), ("markup", "buy", 202),
+                      ("markup", "sell", 0), ("markup", "sell", -201),
+                      ("markup", "buy", None), ("markup", "sell", None),
+                      ("accumulation", "buy", 200), ("accumulation", "sell", None),
+                      ("distribution", "sell", -200),
+                  )]
+        card = ai_memory.scorecard({
+            "days": [], "blocked": [], "buys": [], "rounds": [], "trades": trades,
+        })
+        group = card["by_main_force"]
+        self.assertEqual(group["markup"]["mean_post_move_bps"], 50)
+        self.assertEqual(group["markup"]["buy_mean_post_move_bps"], 201)
+        self.assertEqual(group["markup"]["sell_mean_post_move_bps"], -101)
+        self.assertEqual(group["accumulation"]["buy_mean_post_move_bps"], 200)
+        self.assertIsNone(group["accumulation"]["sell_mean_post_move_bps"])
+        self.assertIsNone(group["distribution"]["buy_mean_post_move_bps"])
+        self.assertEqual(group["distribution"]["sell_mean_post_move_bps"], -200)
+
+    def test_old_ledger_without_trade_tables_remains_compatible(self):
+        with tempfile.TemporaryDirectory() as tmp, ledger(Path(tmp)) as db:
+            quote(db, close_round(db, "2026-11-20"), "600000.SH", 1000)
+            db.commit()
+            memory = ai_memory.collect(db)
+            self.assertEqual(memory["trades"], [])
+            self.assertEqual(memory["days"], ["2026-11-20"])
 
 
 class ClosedSessionTests(unittest.TestCase):

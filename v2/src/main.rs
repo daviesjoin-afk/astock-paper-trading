@@ -1456,6 +1456,39 @@ async fn live_evolution_history(State(state): State<LiveAppState>) -> LiveApiRes
     live_response(db.evolution().map_err(live_api_error)?)
 }
 
+async fn live_arena() -> LiveApiResult {
+    let root = env::var_os("ASTOCK_V2_EVOLUTION_ROOT")
+        .unwrap_or_else(|| "/var/lib/astock-live-evolution".into());
+    read_arena_leaderboard(std::path::Path::new(&root)).await
+}
+
+async fn read_arena_leaderboard(root: &std::path::Path) -> LiveApiResult {
+    let bytes = match tokio::fs::read(root.join("arena").join("leaderboard.json")).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Json(json!({
+                "status": "empty",
+                "candidates": [],
+                "counts": {"live": 0, "canary": 0, "shadow": 0, "rolled_back": 0, "retired": 0},
+            })));
+        }
+        Err(error) => {
+            return Err(live_api_error(IntradayError::Integrity(format!(
+                "arena_leaderboard_read: {error}"
+            ))));
+        }
+    };
+    let mut leaderboard: serde_json::Map<String, Value> =
+        serde_json::from_slice(&bytes).map_err(|error| live_api_error(error.into()))?;
+    leaderboard.entry("status").or_insert_with(|| json!("ok"));
+    Ok(Json(Value::Object(leaderboard)))
+}
+
+async fn live_main_force(State(state): State<LiveAppState>) -> LiveApiResult {
+    let db = state.reader.lock().await;
+    live_response(db.latest_main_force_summary().map_err(live_api_error)?)
+}
+
 async fn live_sentiment(State(state): State<LiveAppState>) -> LiveApiResult {
     let db = state.reader.lock().await;
     live_response(db.latest_sentiment().map_err(live_api_error)?)
@@ -1510,7 +1543,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let live_database = env::var("ASTOCK_V2_LIVE_DB")
         .unwrap_or_else(|_| "work/live/intraday.sqlite3".into());
     let live_writer = IntradayStore::open(&live_database)
-        .map_err(|error| format!("{error}"))?;
+        .map_err(|error| format!("{error}"))?
+        .with_steady_exit_confirmation(
+            !env::var("ASTOCK_V2_STEADY_EXIT_CONFIRM")
+                .is_ok_and(|value| value == "0" || value.eq_ignore_ascii_case("false")),
+        );
     // The live writer initializes WAL and its sidecars; the reader is separate
     // so a long GET never waits on a round's write lock.
     let live_reader = IntradayStore::open_read_only(&live_database)
@@ -1622,6 +1659,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/v2/live/equity-curve", get(live_equity_curve))
         .route("/v2/live/evolve", post(live_evolve))
         .route("/v2/live/evolution", get(live_evolution_history))
+        .route("/v2/live/arena", get(live_arena))
+        .route("/v2/live/main-force", get(live_main_force))
         .route("/v2/live/ai", get(live_ai_observations))
         .route("/v2/live/symbol", get(live_symbol_archive))
         .route("/v2/live/risk", get(live_risk_summary))
@@ -1646,6 +1685,54 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn arena_leaderboard_distinguishes_missing_valid_and_invalid_files() {
+        let root = env::temp_dir().join(format!("astock-v2-arena-{}", std::process::id()));
+        let arena = root.join("arena");
+        std::fs::create_dir_all(&arena).unwrap();
+        let path = arena.join("leaderboard.json");
+
+        let Json(empty) = read_arena_leaderboard(&root).await.unwrap();
+        assert_eq!(
+            empty,
+            json!({
+                "status": "empty",
+                "candidates": [],
+                "counts": {"live": 0, "canary": 0, "shadow": 0, "rolled_back": 0, "retired": 0},
+            })
+        );
+
+        let mut expected = json!({
+            "day": "2026-11-20",
+            "candidates": [{"candidate_id": "test-candidate", "status": "shadow"}],
+            "counts": {"live": 0, "canary": 0, "shadow": 1, "rolled_back": 0, "retired": 0},
+        });
+        std::fs::write(&path, expected.to_string()).unwrap();
+        let Json(valid) = read_arena_leaderboard(&root).await.unwrap();
+        expected["status"] = json!("ok");
+        assert_eq!(valid, expected);
+
+        expected["status"] = json!("archived");
+        std::fs::write(&path, expected.to_string()).unwrap();
+        let Json(with_status) = read_arena_leaderboard(&root).await.unwrap();
+        assert_eq!(with_status, expected);
+
+        for invalid in ["{broken", "[]"] {
+            std::fs::write(&path, invalid).unwrap();
+            let (status, Json(body)) = read_arena_leaderboard(&root).await.unwrap_err();
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(body["error"].is_string());
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let (status, Json(body)) = read_arena_leaderboard(&root).await.unwrap_err();
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body["error"].is_string());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::remove_dir(&arena).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+    }
 
     #[test]
     fn app_state_read_and_write_locks_are_independent() {
@@ -1702,6 +1789,7 @@ mod tests {
                 volume: Some(100),
                 amount_cents: Some(110_000),
                 avg_volume: Some(100),
+                pulse_volume_ratio_bps: None,
                 volume_recovery_bps: None,
                 trailing_closes: Vec::new(),
                 tradable: Some(true),

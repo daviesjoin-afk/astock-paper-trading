@@ -1,0 +1,9 @@
+[Unit]
+Description=Compact the AStock V2 intraday paper database weekly
+
+[Timer]
+OnCalendar=Sat *-*-* 03:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

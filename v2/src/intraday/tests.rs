@@ -9,9 +9,144 @@ use std::collections::BTreeSet;
 use serde_json::json;
 
 use super::{
-    Advice, AdviceSuggestion, CreateAccountRequest, IntradayStore, Quote, RunRoundRequest, Slot,
-    decision::{MIN_AI_CONFIDENCE, apply_ai_advice}, store::EvolveRequest,
+    Advice, AdviceSuggestion, CreateAccountRequest, FactorBreakdown, IntradayStore, Quote,
+    RunRoundRequest, Slot,
+    decision::{MIN_AI_CONFIDENCE, apply_ai_advice, classify_main_force, factor_breakdown},
+    store::EvolveRequest,
 };
+
+#[test]
+fn stage_b_thesis_is_bounded_persisted_and_slot_scoped() {
+    for inv in [1_019, 1_020, 1_021, 0, -1] {
+        let mut db = store();
+        let mut next = request("thesis", "2026-11-20T10:30:00+08:00", vec![strong_quote("600000.SH")]);
+        next.advice = Some(Advice {
+            raw_advice: Some(json!({"confidence": 100, "suggestions": [{
+                "symbol": "600000.SH", "slot": "steady", "side": "buy",
+                "bull_case": "多".repeat(600), "bear_case": "空".repeat(600),
+                "invalidation_price_cents": inv
+            }]})),
+            ..Advice::default()
+        });
+        let result = db.run_round(&next).unwrap();
+        let blocked = inv >= 1_020;
+        let steady = result.decisions.iter().find(|d| d.slot == Slot::Steady).unwrap();
+        assert_eq!(steady.side, if blocked { "hold" } else { "buy" });
+        assert_eq!(steady.blocked_reason.as_deref(), blocked.then_some("ai_thesis_invalidated"));
+        assert!(result.trades.iter().any(|t| t.slot == Slot::Aggressive && t.side == "buy"));
+        assert_eq!(result.trades.iter().any(|t| t.slot == Slot::Steady), !blocked);
+        let raw: String = db.conn.query_row(
+            "SELECT application_json FROM ai_observation WHERE round_id='thesis'", [], |r| r.get(0),
+        ).unwrap();
+        let persisted: super::decision::AiApplication = serde_json::from_str(&raw).unwrap();
+        let item = &persisted.suggestions[0];
+        assert_eq!(item.bull_case.as_ref().unwrap().chars().count(), 512);
+        assert_eq!(item.bear_case.as_ref().unwrap().chars().count(), 512);
+        assert_eq!(item.invalidation_price_cents, (inv > 0).then_some(inv));
+        assert_eq!(db.run_round(&next).unwrap().trades, result.trades);
+    }
+    let typed: AdviceSuggestion = serde_json::from_value(json!({
+        "symbol": "600000.SH", "side": "sell", "bull_case": "多", "bear_case": "空",
+        "invalidation_price_cents": 1234
+    })).unwrap();
+    let ai = apply_ai_advice("typed", Some(Advice { confidence: Some(100), suggestions: vec![typed], ..Advice::default() }));
+    assert_eq!(ai.suggestions[0].invalidation_price_cents, Some(1234));
+    assert_eq!(ai.suggestions[0].bull_case.as_deref(), Some("多"));
+    assert_eq!(ai.suggestions[0].bear_case.as_deref(), Some("空"));
+}
+
+#[test]
+fn stage_b_partial_profit_is_lot_rounded_once_and_does_not_buy_back() {
+    let mut db = store();
+    let opened = buy(&mut db, "open", "2026-11-20", "600000.SH");
+    assert_eq!(opened.len(), 2);
+    let mut next = request("trim", "2026-11-23T10:30:00+08:00", vec![quote("600000.SH", 1_085, 1_080)]);
+    // A deep top-up cannot undo the deterministic trim in the same round.
+    next.advice = Some(serde_json::from_value(json!({"confidence":100, "mode":"deep", "suggestions":[
+        {"symbol":"600000.SH", "side":"buy"}
+    ]})).unwrap());
+    let trimmed = db.run_round(&next).unwrap();
+    assert_eq!(trimmed.trades.len(), 2, "{:?}", trimmed.trades);
+    for trade in &trimmed.trades {
+        let original = opened.iter().find(|t| t.slot == trade.slot).unwrap();
+        assert_eq!(trade.reason, "partial_take_profit");
+        assert_eq!(trade.quantity, original.quantity / 2 / 100 * 100);
+        assert_eq!(trade.side, "sell");
+    }
+    assert_eq!(db.run_round(&next).unwrap().trades, trimmed.trades);
+    let again = db.run_round(&request("again", "2026-11-23T10:35:00+08:00", next.quotes.clone())).unwrap();
+    assert!(again.trades.iter().all(|t| t.reason != "partial_take_profit"), "{:?}", again.trades);
+    assert!(db.reconcile().unwrap().is_empty());
+    // A later real buy resets the partial-profit cycle for that slot/symbol.
+    next.round_id = "top-up".into();
+    next.quote_time = "2026-11-23T10:40:00+08:00".into();
+    let top_up = db.run_round(&next).unwrap();
+    assert!(top_up.trades.iter().any(|t| t.side == "buy"));
+    let retrim = db.run_round(&request("retrim", "2026-11-24T10:30:00+08:00", vec![quote("600000.SH", 1_140, 1_135)])).unwrap();
+    assert!(retrim.trades.iter().any(|t| t.reason == "partial_take_profit"), "{:?}", retrim.trades);
+    assert!(db.reconcile().unwrap().is_empty());
+}
+
+#[test]
+fn stage_b_partial_profit_respects_t1_markup_and_threshold() {
+    for case in ["t1", "markup", "below", "sealed", "normal_sell"] {
+        let mut db = store();
+        let opened = buy(&mut db, "open", "2026-11-20", "600000.SH");
+        let mut q = quote("600000.SH", 1_085, 1_080);
+        if case == "markup" {
+            q = quote("600000.SH", 1_085, 1_060);
+            q.amount_cents = Some(1_070 * q.volume.unwrap());
+            assert_eq!(factor_breakdown(&q).main_force_state.as_deref(), Some("markup"));
+        } else if case == "below" {
+            q = quote("600000.SH", 1_080, 1_080);
+        } else if case == "sealed" {
+            q.limit_down_cents = Some(1_085);
+            q.open_cents = Some(1_085);
+            q.high_cents = Some(1_085);
+            q.low_cents = Some(1_085);
+        } else if case == "normal_sell" {
+            q = quote("600000.SH", 1_250, 1_245);
+        }
+        let day = if case == "t1" { "2026-11-20" } else { "2026-11-23" };
+        let result = db.run_round(&request("check", &format!("{day}T10:30:00+08:00"), vec![q])).unwrap();
+        assert!(result.trades.iter().all(|t| t.reason != "partial_take_profit"), "{case}: {:?}", result.trades);
+        if case == "normal_sell" {
+            assert_eq!(result.trades.len(), 2);
+            for trade in result.trades {
+                assert_eq!(trade.side, "sell");
+                assert_eq!(trade.quantity, opened.iter().find(|t| t.slot == trade.slot).unwrap().quantity);
+            }
+        }
+        assert!(db.reconcile().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn stage_b_probe_budget_has_explicit_positive_and_negative_boundaries() {
+    use super::store::probe_entry_budget_cents as budget;
+    for state in [None, Some("neutral"), Some("washout"), Some("distribution")] {
+        assert_eq!(budget(400_000, true, state, true), 200_000);
+        assert_eq!(budget(900_001, true, state, true), 450_000);
+        assert_eq!(budget(399_999, true, state, true), 399_999);
+        assert_eq!(budget(900_000, false, state, true), 900_000);
+        assert_eq!(budget(900_000, true, state, false), 900_000);
+    }
+    for state in [Some("accumulation"), Some("markup")] {
+        assert_eq!(budget(900_000, true, state, true), 900_000);
+    }
+    assert_eq!(budget(-1, true, None, true), -1);
+}
+
+#[test]
+fn stage_b_freeze_and_labels_match_contract() {
+    let quotes: Vec<_> = (0..100).map(|i| quote(&format!("{i:06}.SH"), 920, 1_000)).collect();
+    let sentiment = super::compute_market_sentiment(&quotes, None, None);
+    assert!(sentiment.score < 25);
+    assert_eq!(sentiment.recommended_max_exposure_bps, 3_500);
+    assert_eq!(sentiment.posture, "亏钱效应显著，严控新开仓，防守控仓 ≤35%");
+    assert_eq!(super::labels::blocked_label(Some("ai_thesis_invalidated")), "AI逻辑已跌破失效价");
+    assert_eq!(super::labels::trade_reason_label("partial_take_profit"), "分批止盈（锁半仓利润）");
+}
 
 const CASH: i64 = 10_000_000;
 
@@ -29,6 +164,7 @@ fn quote(symbol: &str, price: i64, prev: i64) -> Quote {
         volume: Some(200_000),
         amount_cents: Some(price * 200_000),
         avg_volume: Some(100_000),
+        pulse_volume_ratio_bps: None,
         volume_recovery_bps: None,
         trailing_closes: Vec::new(),
         tradable: Some(true),
@@ -88,6 +224,220 @@ fn buy(store: &mut IntradayStore, round_id: &str, day: &str, symbol: &str) -> Ve
 }
 
 #[test]
+fn main_force_classifier_uses_observed_factors_in_priority_order() {
+    // Threshold edges plus overlaps: distribution beats accumulation and
+    // washout, and markup beats accumulation.
+    for (expected, prev, open, vwap, position, upper, lower, pulse, volume) in [
+        ("distribution", 300, -30, -120, 7_000, 20, 0, None, None),
+        ("distribution", 350, 100, 0, 5_500, 150, 0, None, None),
+        ("distribution", 250, 0, 0, 7_000, 0, 60, Some(30_000), None),
+        ("distribution", 250, 50, -80, 7_000, 0, 0, Some(30_000), None),
+        ("markup", 150, 50, 50, 6_500, 119, 60, Some(12_000), None),
+        ("accumulation", -150, 20, -50, 5_500, 149, 60, None, None),
+        ("accumulation", 100, 20, 0, 7_000, 0, 0, Some(12_000), None),
+        ("accumulation", 100, 20, 0, 7_000, 0, 0, None, Some(12_000)),
+        ("washout", 0, -250, -120, 5_000, 119, 0, Some(8_500), None),
+        ("washout", 0, 150, 30, 5_000, 119, 0, None, Some(9_500)),
+        ("washout", 0, 0, 0, 5_000, 0, 50, None, None),
+        ("neutral", 0, -250, -120, 5_000, 119, 0, Some(8_501), Some(9_500)),
+        ("neutral", 0, 0, 0, 5_000, 0, 0, None, None),
+    ] {
+        let factors = FactorBreakdown {
+            momentum_prev_close_bps: Some(prev),
+            momentum_open_bps: Some(open),
+            vwap_distance_bps: Some(vwap),
+            intraday_position_bps: Some(position),
+            kbar_upper_wick_bps: Some(upper),
+            kbar_lower_wick_bps: Some(lower),
+            pulse_volume_ratio_bps: pulse,
+            volume_ratio_bps: volume,
+            ..Default::default()
+        };
+        assert_eq!(classify_main_force(&factors), expected, "{factors:?}");
+    }
+}
+
+#[test]
+fn main_force_factors_withhold_missing_facts_and_accept_old_json() {
+    let mut q = quote("600000.SH", 1_030, 1_000);
+    q.open_cents = Some(1_030);
+    q.high_cents = Some(1_031);
+    q.low_cents = Some(1_029);
+    q.pulse_volume_ratio_bps = Some(i64::MAX);
+    let factors = factor_breakdown(&q);
+    assert_eq!(factors.vwap_distance_bps, Some(0));
+    assert_eq!(factors.pulse_volume_ratio_bps, Some(1_000_000));
+    assert_eq!(factors.main_force_state.as_deref(), Some("distribution"));
+    assert!(factors.notes.iter().any(|note| note == "main_force:distribution"));
+
+    for incomplete in [
+        Quote { amount_cents: None, ..q.clone() },
+        Quote { low_cents: None, ..q.clone() },
+        Quote { open_cents: None, ..q.clone() },
+        Quote { pulse_volume_ratio_bps: Some(-1), ..q.clone() },
+    ] {
+        let factors = factor_breakdown(&incomplete);
+        assert_eq!(factors.main_force_state.as_deref(), Some("neutral"), "{incomplete:?}");
+        assert!(!factors.notes.iter().any(|note| note.starts_with("main_force:")));
+        if incomplete.pulse_volume_ratio_bps == Some(-1) {
+            assert_eq!(factors.pulse_volume_ratio_bps, None);
+        }
+    }
+    for invalid in [
+        Quote { price_cents: 0, ..q.clone() },
+        Quote { prev_close_cents: 0, ..q.clone() },
+    ] {
+        assert_eq!(factor_breakdown(&invalid).main_force_state, None);
+    }
+
+    let legacy_quote: Quote = serde_json::from_value(json!({
+        "symbol": "600000.SH", "price_cents": 1_030, "prev_close_cents": 1_000
+    })).unwrap();
+    assert_eq!(legacy_quote.pulse_volume_ratio_bps, None);
+    let pulse_quote: Quote = serde_json::from_value(json!({
+        "symbol": "600000.SH", "price_cents": 1_030, "prev_close_cents": 1_000,
+        "pulse_volume_ratio_bps": 8_500
+    })).unwrap();
+    assert_eq!(pulse_quote.pulse_volume_ratio_bps, Some(8_500));
+
+    let empty_factors = FactorBreakdown::default();
+    let legacy_factors = serde_json::to_value(&empty_factors).unwrap();
+    for key in ["vwap_distance_bps", "pulse_volume_ratio_bps", "main_force_state"] {
+        assert!(legacy_factors.get(key).is_none(), "{legacy_factors}");
+    }
+    assert_eq!(serde_json::from_value::<FactorBreakdown>(legacy_factors).unwrap(), empty_factors);
+}
+
+#[test]
+fn main_force_distribution_blocks_rule_buys_and_ai_force_buys() {
+    let symbol = "600000.SH";
+    for ai_buy in [false, true] {
+        let mut trap = strong_quote(symbol);
+        trap.price_cents = 1_030;
+        trap.open_cents = Some(1_034);
+        trap.high_cents = Some(1_035);
+        trap.low_cents = Some(if ai_buy { 1_029 } else { 1_005 });
+        trap.amount_cents = Some(1_045 * trap.volume.unwrap());
+        if ai_buy {
+            // Score stays below the rule entry bar, so only AI can propose a buy.
+            trap.avg_volume = None;
+            trap.trailing_closes.clear();
+        }
+        let mut round = request("trap", "2026-11-24T10:00:00+08:00", vec![trap]);
+        round.advice = ai_buy.then(|| serde_json::from_value(json!({
+            "confidence": 100, "mode": "deep", "suggestions": [
+                {"symbol": symbol, "side": "buy"}
+            ]
+        })).unwrap());
+        let blocked = store().run_round(&round).unwrap();
+        assert!(blocked.trades.is_empty());
+        assert_eq!(blocked.decisions.len(), 2);
+        for decision in &blocked.decisions {
+            assert_eq!(decision.reached_threshold, !ai_buy, "{decision:?}");
+            assert_eq!(decision.note.contains("ai_force_buy"), ai_buy, "{decision:?}");
+            assert_eq!(decision.factors_json["main_force_state"].as_str(), Some("distribution"));
+            assert_eq!(decision.blocked_reason.as_deref(), Some("main_force_distribution"));
+            assert_eq!(decision.side, "hold");
+        }
+
+        // Move only VWAP; the unchanged score and advice can now buy.
+        let q = &mut round.quotes[0];
+        q.amount_cents = Some(q.price_cents * q.volume.unwrap());
+        let control = store().run_round(&round).unwrap();
+        assert_eq!(control.trades.len(), 2, "{:?}", control.decisions);
+        assert!(control.trades.iter().all(|trade| trade.side == "buy"));
+        assert!(blocked.decisions.iter().zip(&control.decisions)
+            .all(|(before, after)| before.score == after.score));
+    }
+}
+
+fn washout_quote(symbol: &str, price: i64, prev: i64) -> Quote {
+    let mut q = quote(symbol, price, prev);
+    q.open_cents = Some(price);
+    q.high_cents = Some(price + 1);
+    q.low_cents = Some(price - 1);
+    q.avg_volume = None;
+    q.pulse_volume_ratio_bps = Some(8_500);
+    q
+}
+
+fn main_force_sell_advice(symbol: &str) -> Advice {
+    serde_json::from_value(json!({
+        "confidence": 100, "mode": "deep", "suggestions": [
+            {"symbol": symbol, "side": "sell"}
+        ]
+    })).unwrap()
+}
+
+#[test]
+fn main_force_washout_keeps_a_held_position_from_an_ai_only_sale() {
+    let symbol = "600000.SH";
+    for washout in [false, true] {
+        let mut db = store();
+        assert_eq!(buy(&mut db, "open", "2026-11-24", symbol).len(), 2);
+        let mut q = washout_quote(symbol, 1_020, 1_020);
+        if !washout {
+            q.pulse_volume_ratio_bps = None;
+        }
+        let mut round = request("next", "2026-11-25T10:00:00+08:00", vec![q]);
+        round.advice = Some(main_force_sell_advice(symbol));
+        let outcome = db.run_round(&round).unwrap();
+        assert_eq!(outcome.trades.len(), if washout { 0 } else { 2 });
+        for row in &outcome.decisions {
+            assert!(row.note.contains("ai_force_sell"), "{row:?}");
+            assert!(!row.reached_threshold, "{row:?}");
+            assert_eq!(row.side, if washout { "hold" } else { "sell" });
+            assert_eq!(row.blocked_reason.as_deref(), washout.then_some("main_force_washout_hold"));
+        }
+    }
+}
+
+#[test]
+fn main_force_washout_never_delays_risk_or_rule_exits() {
+    let symbol = "600000.SH";
+    for (price, prev, peak, ai_sell, reached_threshold, reason) in [
+        (880, 880, None, true, false, "stop_or_take_profit"),
+        (1_250, 1_250, None, true, false, "stop_or_take_profit"),
+        (1_040, 1_040, Some(1_110), true, false, "trailing_stop"),
+        (1_000, 1_080, None, false, true, "score_exit"),
+        (1_000, 1_080, None, true, true, "ai_force_sell"),
+    ] {
+        let mut db = store().with_steady_exit_confirmation(true);
+        assert_eq!(buy(&mut db, "open", "2026-11-24", symbol).len(), 2);
+        db.conn.execute("UPDATE position SET peak_price_cents=?", [peak]).unwrap();
+        let mut round = request("exit", "2026-11-25T10:00:00+08:00",
+                                vec![washout_quote(symbol, price, prev)]);
+        round.advice = ai_sell.then(|| main_force_sell_advice(symbol));
+        let outcome = db.run_round(&round).unwrap();
+        if reached_threshold {
+            // Rule exits are never blocked by washout: aggressive sells immediately,
+            // while steady still honours its normal 2-round confirmation.
+            assert_eq!(outcome.trades.len(), 1, "{reason}: {:?}", outcome.decisions);
+            assert_eq!(outcome.trades[0].slot, Slot::Aggressive);
+            assert_eq!((outcome.trades[0].side.as_str(), outcome.trades[0].reason.as_str()), ("sell", reason));
+            for row in &outcome.decisions {
+                assert_eq!(row.factors_json["main_force_state"].as_str(), Some("washout"));
+                assert!(row.reached_threshold, "{row:?}");
+                assert_ne!(row.blocked_reason.as_deref(), Some("main_force_washout_hold"));
+                if row.slot == Slot::Steady {
+                    assert_eq!(row.blocked_reason.as_deref(), Some("steady_sell_wait_confirm"));
+                } else {
+                    assert_eq!(row.blocked_reason, None);
+                }
+            }
+        } else {
+            assert_eq!(outcome.trades.len(), 2, "{reason}: {:?}", outcome.decisions);
+            assert!(outcome.trades.iter().all(|trade| trade.side == "sell" && trade.reason == reason));
+            for row in &outcome.decisions {
+                assert_eq!(row.factors_json["main_force_state"].as_str(), Some("washout"));
+                assert!(!row.reached_threshold, "{row:?}");
+                assert_eq!(row.blocked_reason, None, "{row:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn daily_pnl_uses_the_previous_session_last_equity_and_keeps_cumulative_profit() {
     let mut db = store();
     let no_round = db.account_view().unwrap();
@@ -139,6 +489,7 @@ fn an_ai_sell_of_an_unheld_name_is_recorded_and_cannot_trade() {
             symbol: "600000.SH".into(), side: "sell".into(),
             score_delta: None, weight_bps: None, target_weight_bps: None,
             reason: None, slot: None,
+            ..AdviceSuggestion::default()
         }],
         ..Advice::default()
     });
@@ -245,6 +596,123 @@ fn a_live_quote_produces_real_fills_with_fees_and_whole_lots() {
     let curve = store.equity_curve().unwrap();
     assert_eq!(curve.len(), 1);
     assert!(curve[0].equity_cents > 0);
+}
+
+fn deep_buy_advice(symbol: &str, target_weight_bps: i64) -> Advice {
+    Advice {
+        confidence: Some(90),
+        mode: Some("deep".into()),
+        suggestions: vec![AdviceSuggestion {
+            symbol: symbol.into(),
+            side: "buy".into(),
+            target_weight_bps: Some(target_weight_bps),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn st_and_delisting_names_block_new_entries_and_scale_ins_including_ai_buys() {
+    const HELD: &str = "600000.SH";
+    const NEW: &str = "600001.SH";
+    for name in ["ST测试", " *st测试 ", "S*ST测试", "SST测试", "测试退"] {
+        let mut db = store();
+        let mut seed = request("seed", "2026-11-20T09:31:00+08:00", vec![strong_quote(HELD)]);
+        seed.advice = Some(deep_buy_advice(HELD, 750));
+        assert_eq!(db.run_round(&seed).unwrap().trades.len(), 2);
+
+        for (id, at, force_buy) in [
+            ("rule", "2026-11-20T10:00:00+08:00", false),
+            ("ai", "2026-11-20T10:03:00+08:00", true),
+        ] {
+            let quotes = [HELD, NEW]
+                .into_iter()
+                .map(|symbol| {
+                    let mut item = if force_buy {
+                        quote(symbol, 1_020, 1_020)
+                    } else {
+                        strong_quote(symbol)
+                    };
+                    item.name = Some(name.into());
+                    item
+                })
+                .collect();
+            let mut round = request(id, at, quotes);
+            if force_buy {
+                let mut advice = deep_buy_advice(HELD, 1_500);
+                advice.suggestions.extend(deep_buy_advice(NEW, 1_500).suggestions);
+                round.advice = Some(advice);
+            }
+            let outcome = db.run_round(&round).unwrap();
+            assert!(outcome.trades.is_empty(), "{name} ({id})");
+            assert_eq!(outcome.decisions.len(), 4);
+            for decision in outcome.decisions {
+                assert_eq!(decision.side, "hold", "{name} ({id})");
+                assert_eq!(decision.blocked_reason.as_deref(), Some("st_or_delisting"));
+                assert_eq!(decision.note.contains("scale_in"), decision.symbol == HELD);
+                assert_eq!(decision.note.contains("ai_force_buy"), force_buy);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_sellable_st_position_can_still_exit() {
+    let mut db = store();
+    let symbol = "600000.SH";
+    assert_eq!(buy(&mut db, "seed", "2026-11-20", symbol).len(), 2);
+    let mut weakened = quote(symbol, 890, 900);
+    weakened.name = Some("*ST测试".into());
+    let outcome = db
+        .run_round(&request("exit", "2026-11-23T10:00:00+08:00", vec![weakened]))
+        .unwrap();
+    assert_eq!(outcome.trades.len(), 2);
+    assert!(outcome.trades.iter().all(|trade| trade.side == "sell"));
+    assert!(outcome.account.positions.is_empty());
+}
+
+#[test]
+fn a_forward_replay_does_not_buy_a_stock_newly_marked_st_at_execution() {
+    let mut db = store();
+    let prior = request("prior", "2026-11-20T10:00:00+08:00", vec![strong_quote("600000.SH")]);
+    let mut executing = prior.clone();
+    executing.round_id = "execution".into();
+    executing.quote_time = "2026-11-20T10:03:00+08:00".into();
+    executing.quotes[0].name = Some("ST测试".into());
+    let outcome = db
+        .run_forward_research_round(&executing, Some(&prior), super::ResearchEntryPolicy::Baseline)
+        .unwrap();
+    assert!(outcome.trades.is_empty());
+}
+
+#[test]
+fn buy_notional_below_the_floor_is_skipped_but_the_boundary_fills() {
+    let mut db = store();
+    let symbol = "600000.SH";
+    // A 0.30% target on a 50,000-yuan slot budgets 150 yuan: one 122-yuan lot.
+    let mut tiny = request(
+        "tiny", "2026-11-20T10:00:00+08:00", vec![quote(symbol, 122, 120)],
+    );
+    tiny.advice = Some(deep_buy_advice(symbol, 30));
+    let skipped = db.run_round(&tiny).unwrap();
+    assert_eq!(skipped.decisions.len(), 2);
+    assert!(skipped.decisions.iter().all(|decision|
+        decision.blocked_reason.as_deref() == Some("order_below_min_notional")));
+    assert!(skipped.trades.is_empty());
+    assert!(db.trades().unwrap().is_empty());
+    assert_eq!(skipped.account.cash_cents, CASH);
+
+    // A 5% target budgets 2,500 yuan: exactly one 2,000-yuan lot plus fees.
+    let mut boundary = request(
+        "boundary", "2026-11-20T10:03:00+08:00", vec![quote(symbol, 2_000, 2_000)],
+    );
+    boundary.advice = Some(deep_buy_advice(symbol, 500));
+    let filled = db.run_round(&boundary).unwrap();
+    assert_eq!(filled.trades.len(), 2);
+    assert!(filled.trades.iter().all(|trade|
+        trade.side == "buy" && trade.quantity * trade.price_cents == 200_000));
+    assert_eq!(db.trades().unwrap().len(), 2);
 }
 
 #[test]
@@ -653,6 +1121,7 @@ fn cash_never_goes_negative_and_a_missing_price_never_becomes_prev_close() {
         volume: Some(1_000_000),
         amount_cents: None,
         avg_volume: Some(100_000),
+        pulse_volume_ratio_bps: None,
         volume_recovery_bps: None,
         trailing_closes: vec![100_000_000; 6],
         tradable: Some(true),
@@ -805,6 +1274,7 @@ fn round_note_reports_history_state_without_contradicting_itself() {
 
     fn signal(used_history: bool) -> DecisionSignal {
         DecisionSignal {
+            risk_exit: false,
             round_id: "r1".into(),
             slot: Slot::Steady,
             symbol: "600000.SH".into(),
@@ -1746,76 +2216,219 @@ fn the_intraday_connection_keeps_its_throughput_settings() {
 
 // ---- decision row size (archive budget) ----------------------------------
 
-/// A hold decision keeps a compact factor summary; an order keeps the full
-/// breakdown. Without this, one day of 5 219 symbols x 80 rounds wrote 265 MB
-/// of factor JSON, 94% of it for rows that placed no order at all.
 #[test]
-fn hold_decisions_store_a_compact_factor_summary_orders_keep_everything() {
-    let mut store = store();
-    // A weak quote: this symbol will be a hold for both slots.
-    let mut quiet = quote("000002.SZ", 1_001, 1_000);
-    quiet.high_cents = Some(1_002);
-    quiet.low_cents = Some(999);
-    quiet.open_cents = Some(1_000);
-    let _outcome = store
+fn only_inert_unheld_decisions_omit_factors() {
+    let mut db = store();
+    let symbol = "600000.SH";
+    let mut quiet = quote("000002.SZ", 1_000, 1_000);
+    quiet.avg_volume = None;
+    let mut untradeable = quote("000003.SZ", 1_000, 1_000);
+    untradeable.tradable = Some(false);
+    let mut st = strong_quote("600001.SH");
+    st.name = Some("*ST风险".into());
+    let opened = db
         .run_round(&request(
             "r-compact",
             "2026-11-20T09:31:00+08:00",
-            vec![quiet, strong_quote("600000.SH")],
+            vec![quiet.clone(), strong_quote(symbol), untradeable, st],
         ))
         .unwrap();
 
-    let rows: Vec<(String, String, String)> = store
-        .conn
-        .prepare("SELECT symbol, side, factors_json FROM decision WHERE round_id='r-compact'")
-        .unwrap()
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert!(!rows.is_empty());
+    let assert_quiet_omitted = |db: &IntradayStore, round_id: &str| {
+        let payloads: Vec<String> = db
+            .conn
+            .prepare("SELECT factors_json FROM decision WHERE round_id=? AND symbol='000002.SZ'")
+            .unwrap()
+            .query_map([round_id], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(payloads, ["{}", "{}"], "{round_id}");
+    };
+    assert_quiet_omitted(&db, "r-compact");
 
-    for (symbol, side, payload) in &rows {
-        let parsed: serde_json::Value = serde_json::from_str(payload)
-            .unwrap_or_else(|error| panic!("{symbol}/{side} payload is not JSON: {error}"));
-        if side == "hold" {
-            assert_eq!(
-                parsed.get("compact").and_then(serde_json::Value::as_bool),
-                Some(true),
-                "a hold row must be marked compact"
-            );
-            // The components that produced the score survive; score and
-            // threshold are columns on the row itself, not duplicated here.
-            assert!(
-                parsed.get("momentum_prev_close_bps").is_some(),
-                "momentum is kept"
-            );
-            assert!(
-                parsed.get("intraday_position_bps").is_some(),
-                "intraday position is kept"
-            );
-            assert!(parsed.get("notes").is_some(), "factor notes are kept");
-            // The fields that existed only for a full replay are dropped.
-            assert!(
-                parsed.get("kbar_lower_wick_bps").is_none(),
-                "the full k-bar breakdown is not stored for a hold"
-            );
-        } else {
-            assert!(
-                parsed.get("compact").is_none(),
-                "an order keeps the complete FactorBreakdown"
-            );
-            assert!(
-                parsed.get("kbar_lower_wick_bps").is_some(),
-                "the full breakdown is present for a fill"
-            );
+    let assert_full = |factors: &serde_json::Value| {
+        let parsed: super::decision::FactorBreakdown = serde_json::from_value(factors.clone()).unwrap();
+        assert_eq!(factors, &serde_json::to_value(parsed).unwrap());
+    };
+    for row in &opened.decisions {
+        match row.symbol.as_str() {
+            "600000.SH" => assert_eq!((row.side.as_str(), row.blocked_reason.as_ref()), ("buy", None)),
+            "000003.SZ" => assert_eq!(row.blocked_reason.as_deref(), Some("no_live_price")),
+            "600001.SH" => {
+                assert!(row.reached_threshold);
+                assert_eq!(row.blocked_reason.as_deref(), Some("st_or_delisting"));
+            }
+            _ => continue,
         }
+        assert_full(&row.factors_json);
     }
 
-    // Every decision still decodes through the read model the console uses.
-    let decisions = store.decisions("r-compact").unwrap();
-    assert_eq!(decisions.len(), rows.len());
-    assert!(decisions.iter().all(|item| !item.factors_json.is_null()));
+    let mut held = quote(symbol, 1_020, 1_020);
+    held.avg_volume = None;
+    let out = db.run_round(&request("held", "2026-11-20T10:00:00+08:00", vec![held])).unwrap();
+    assert_eq!(out.decisions.len(), 2);
+    for row in out.decisions {
+        assert_eq!(row.side, "hold");
+        assert!(!row.ai_applied && row.blocked_reason.is_none() && !row.reached_threshold);
+        assert_full(&row.factors_json);
+    }
+
+    let mut named = quiet.clone();
+    named.symbol = "000004.SZ".into();
+    let mut ai_blocked = quiet.clone();
+    ai_blocked.symbol = "000005.SZ".into();
+    let mut exit = request(
+        "exit",
+        "2026-11-23T10:30:00+08:00",
+        vec![quote(symbol, 890, 940), quiet, named, ai_blocked],
+    );
+    exit.advice = Some(
+        serde_json::from_value(json!({
+            "confidence": 100,
+            "bias": 1,
+            "mode": "deep",
+            "blocked_symbols": ["000005.SZ"],
+            "suggestions": [
+                {"symbol": "000004.SZ", "slot": "steady", "side": "sell"},
+                {"symbol": "000004.SZ", "slot": "aggressive", "side": "hold", "score_delta": 1}
+            ]
+        }))
+        .unwrap(),
+    );
+    let out = db.run_round(&exit).unwrap();
+    assert_eq!(out.trades.iter().filter(|trade| trade.side == "sell").count(), 2);
+    assert_eq!(out.decisions.len(), 8);
+    for row in out.decisions {
+        assert_eq!(row.ai_bias, 1);
+        assert!(row.ai_applied);
+        match row.symbol.as_str() {
+            "600000.SH" => assert_eq!(row.side, "sell"),
+            "000002.SZ" => {
+                assert_eq!(row.side, "hold");
+                assert!(row.blocked_reason.is_none() && !row.reached_threshold);
+                continue;
+            }
+            "000004.SZ" => {
+                assert_eq!(row.side, "hold");
+                assert!(row.blocked_reason.is_none() && !row.reached_threshold);
+                assert_eq!(
+                    row.note.contains("ai_sell_without_position"),
+                    row.slot == Slot::Steady
+                );
+            }
+            "000005.SZ" => assert_eq!(row.blocked_reason.as_deref(), Some("ai_blocked")),
+            other => panic!("unexpected symbol: {other}"),
+        }
+        assert_full(&row.factors_json);
+    }
+    assert_quiet_omitted(&db, "exit");
+}
+
+#[test]
+fn compact_reclaims_pages_in_a_file_backed_ledger() {
+    let path = std::env::temp_dir().join(format!("intraday-compact-{}.sqlite3", std::process::id()));
+    let mut db = IntradayStore::open(&path).unwrap();
+    db.create_account(&CreateAccountRequest { initial_cash_cents: CASH, created_at: None }).unwrap();
+    buy(&mut db, "open", "2026-11-20", "600000.SH");
+    let account = db.account_view().unwrap();
+    db.conn.execute_batch(
+        "CREATE TABLE compact_fixture(payload BLOB);
+         INSERT INTO compact_fixture VALUES(zeroblob(131072));
+         DROP TABLE compact_fixture;",
+    ).unwrap();
+    let page_count = || db.conn.pragma_query_value(None, "page_count", |row| row.get::<_, i64>(0)).unwrap();
+    let before = page_count();
+    db.compact().unwrap();
+    assert!(page_count() < before);
+    assert_eq!(db.account_view().unwrap(), account);
+    let wal = path.with_extension("sqlite3-wal");
+    assert_eq!(std::fs::metadata(wal).unwrap().len(), 0);
+    drop(db);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn latest_main_force_summary_counts_symbols_and_annotates_each_holding() {
+    let db = IntradayStore::open(":memory:").unwrap();
+    let add_round = |id: &str, at: &str| {
+        db.conn
+            .execute(
+                "INSERT INTO round(round_id, started_at, finished_at, quote_count, trade_count,
+                 ai_ok, equity_cents, regime, note, account_json)
+                 VALUES (?1, ?2, ?2, 0, 0, 0, 10000000, '', '', '{}')",
+                [id, at],
+            )
+            .unwrap();
+    };
+    let add_hold = |round: &str, slot: &str, symbol: &str, factors: serde_json::Value| {
+        db.conn
+            .execute(
+                "INSERT INTO decision(round_id, slot, symbol, score, threshold, reached_threshold,
+                 side, ai_bias, ai_confidence, ai_applied, factors_json, note, created_at)
+                 VALUES (?1, ?2, ?3, 0, 50, 0, 'hold', 0, 0, 0, ?4, '', '2026-11-20')",
+                rusqlite::params![round, slot, symbol, factors.to_string()],
+            )
+            .unwrap();
+    };
+    db.conn
+        .execute_batch(
+            "INSERT INTO position(slot, symbol, quantity, sellable_quantity, avg_cost_cents, updated_at)
+             VALUES ('steady', '600000.SH', 200, 100, 1000, '2026-11-20'),
+                    ('aggressive', '600000.SH', 100, 0, 1000, '2026-11-20'),
+                    ('steady', '000005.SZ', 100, 100, 1000, '2026-11-20'),
+                    ('steady', '000006.SZ', 0, 0, 1000, '2026-11-20');",
+        )
+        .unwrap();
+
+    add_round("zz-close", "2026-11-20T15:00:00+08:00");
+    add_hold("zz-close", "steady", "600000.SH", json!({"main_force_state": "washout"}));
+    let empty = db.latest_main_force_summary().unwrap();
+    assert_eq!(empty.round_id, None);
+    assert!(empty.counts.is_empty());
+    assert!(empty.holdings.is_empty());
+
+    add_round("a-intraday", "2026-11-20T10:35:00+08:00");
+    add_round("z-earlier", "2026-11-20T10:32:00+08:00");
+    add_hold("z-earlier", "steady", "600000.SH", json!({"main_force_state": "accumulation"}));
+    let latest = "a-intraday";
+    add_hold(latest, "steady", "600000.SH", json!({
+        "main_force_state": "distribution", "vwap_distance_bps": -130, "pulse_volume_ratio_bps": 21000
+    }));
+    add_hold(latest, "aggressive", "600000.SH", json!({
+        "main_force_state": "markup", "vwap_distance_bps": 95, "pulse_volume_ratio_bps": 16000
+    }));
+    add_hold(latest, "aggressive", "000001.SZ", json!({"main_force_state": "markup"}));
+    add_hold(latest, "steady", "000002.SZ", json!({"main_force_state": "washout"}));
+    add_hold(latest, "steady", "000003.SZ", json!({}));
+    add_hold(latest, "aggressive", "000003.SZ", json!({}));
+    add_hold(latest, "steady", "000004.SZ", json!({"main_force_state": "accumulation"}));
+    db.conn
+        .execute_batch(
+            "INSERT INTO quote_snapshot(round_id, symbol, name, price_cents, prev_close_cents,
+                 quote_time, fetched_at)
+             VALUES ('a-intraday', '600000.SH', '浦发银行', 1000, 1000, '2026-11-20', '2026-11-20'),
+                    ('zz-close', '600000.SH', '收盘快照', 1000, 1000, '2026-11-20', '2026-11-20');",
+        )
+        .unwrap();
+    db.conn.pragma_update(None, "query_only", true).unwrap();
+
+    let summary = db.latest_main_force_summary().unwrap();
+    assert_eq!(
+        serde_json::to_value(summary).unwrap(),
+        json!({
+            "round_id": latest,
+            "counts": {"accumulation": 1, "markup": 1, "washout": 1, "distribution": 1, "neutral": 1},
+            "holdings": [
+                {"slot": "aggressive", "symbol": "600000.SH", "name": "浦发银行", "quantity": 100,
+                 "main_force_state": "markup", "vwap_distance_bps": 95, "pulse_volume_ratio_bps": 16000},
+                {"slot": "steady", "symbol": "000005.SZ", "name": null, "quantity": 100,
+                 "main_force_state": null, "vwap_distance_bps": null, "pulse_volume_ratio_bps": null},
+                {"slot": "steady", "symbol": "600000.SH", "name": "浦发银行", "quantity": 200,
+                 "main_force_state": "distribution", "vwap_distance_bps": -130, "pulse_volume_ratio_bps": 21000}
+            ]
+        })
+    );
 }
 
 // ---- decision payload budget (signals only) ------------------------------
@@ -2007,19 +2620,11 @@ fn a_slot_holds_five_names_and_tops_up_under_its_ceiling() {
     assert_eq!(Slot::Steady.max_positions(), 5);
     assert_eq!(Slot::Aggressive.max_positions(), 5);
 
-    // Trim the first purchase with a negative sizing tilt so the position sits
-    // below its per-symbol ceiling and a later round has room to add.
+    // Leave enough room under the ceiling for a top-up above the 2,000-yuan minimum.
     let mut db = store();
     let mut first = request("scale-1", "2026-11-20T09:31:00+08:00",
         vec![strong_quote("600000.SH")]);
-    first.advice = Some(Advice {
-        model: Some("test-llm".into()), confidence: Some(90),
-        suggestions: vec![AdviceSuggestion {
-            symbol: "600000.SH".into(), side: "buy".into(),
-            score_delta: None, weight_bps: Some(-2_000), ..Default::default()
-        }],
-        ..Advice::default()
-    });
+    first.advice = Some(deep_buy_advice("600000.SH", 750));
     let opened = db.run_round(&first).unwrap();
     let before = opened.account.positions.iter()
         .find(|p| p.symbol == "600000.SH").unwrap().clone();
@@ -2260,6 +2865,32 @@ fn reconcile_reports_a_clean_ledger_as_clean() {
 }
 
 #[test]
+fn audited_adjustments_reconcile_archived_gaps_and_leave_the_guard_active() {
+    let mut db = store();
+    buy(&mut db, "r-1", "2026-11-20", "600000.SH");
+    let (quantity, debit): (i64, i64) = db.conn.query_row(
+        "SELECT sum(quantity), sum(quantity * price_cents + fee_cents) FROM trade WHERE round_id='r-1'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    db.conn.execute("DELETE FROM trade WHERE round_id='r-1'", []).unwrap();
+    assert_eq!(db.reconcile().unwrap().len(), 2);
+    db.conn.execute(
+        "INSERT INTO ledger_adjustment VALUES
+         ('missing-archive', '', ?1, 0, '2026-12-01', 'verified cash'),
+         ('missing-archive', '600000.SH', 0, ?2, '2026-12-01', 'verified quantity')",
+        rusqlite::params![-debit, quantity],
+    ).unwrap();
+    assert!(db.reconcile().unwrap().is_empty());
+    db.conn.execute("UPDATE account SET cash_cents=cash_cents+1", []).unwrap();
+    db.conn.execute("UPDATE slot_book SET cash_cents=cash_cents+1 WHERE slot='steady'", []).unwrap();
+    let next = request("r-2", "2026-11-20T10:00:00+08:00", vec![strong_quote("600000.SH")]);
+    let error = db.run_round(&next).unwrap_err();
+    assert!(error.to_string().contains("round_would_corrupt_ledger"), "{error}");
+    assert!(db.rounds().unwrap().iter().all(|row| row.round_id != "r-2"));
+}
+
+#[test]
 fn reconcile_catches_cash_that_does_not_match_its_own_trades() {
     // The live book carried ~620 CNY of unexplained cash for days after a reset
     // deleted the fills but not their effect. Nothing reconciled it because
@@ -2434,6 +3065,7 @@ fn a_named_weight_does_not_lift_the_slot_position_cap() {
             symbol: (*symbol).into(), side: "buy".into(),
             score_delta: Some(20), weight_bps: None, target_weight_bps: Some(1_000),
             reason: None, slot: Some("steady".into()),
+            ..AdviceSuggestion::default()
         }).collect(),
         ..Advice::default()
     });
@@ -2462,6 +3094,7 @@ fn a_named_weight_is_bounded_by_the_slot_single_name_ceiling() {
             symbol: "600000.SH".into(), side: "buy".into(),
             score_delta: Some(20), weight_bps: None, target_weight_bps: Some(10_000),
             reason: None, slot: Some("steady".into()),
+            ..AdviceSuggestion::default()
         }],
         ..Advice::default()
     });
@@ -2513,6 +3146,7 @@ fn breakout_quote(symbol: &str, day_gain_bps: i64) -> Quote {
         volume: Some(300_000),
         amount_cents: Some(price * 300_000),
         avg_volume: Some(100_000),
+        pulse_volume_ratio_bps: None,
         volume_recovery_bps: None,
         // A break past the prior 20-day high: the breakout score needs this.
         trailing_closes: vec![960, 970, 980, 990, 995],
@@ -2643,6 +3277,311 @@ fn a_trailing_stop_exits_after_the_peak_give_back() {
         "expected a trailing_stop sell, got {:?}",
         outcome.trades.iter().map(|t| (t.side.clone(), t.reason.clone())).collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn deep_ai_cannot_replace_hard_or_trailing_exits_with_buys() {
+    for (price, prev, peak, reason) in [
+        (890, 940, None, "stop_or_take_profit"),
+        (1040, 1110, Some(1110), "trailing_stop"),
+    ] {
+        let mut db = store();
+        buy(&mut db, "open", "2026-11-24", "600000.SH");
+        db.conn.execute("UPDATE position SET peak_price_cents=?", [peak]).unwrap();
+        let mut next = request("exit", "2026-11-25T10:30:00+08:00",
+            vec![quote("600000.SH", price, prev)]);
+        next.advice = Some(serde_json::from_value(json!({
+            "confidence": 100, "mode": "deep", "suggestions": [
+                {"slot": "steady", "symbol": "600000.SH", "side": "buy", "target_weight_bps": 1500}
+            ]
+        })).unwrap());
+        let outcome = db.run_round(&next).unwrap();
+        assert!(outcome.ai.ai_ok());
+        let fill = outcome.trades.iter().find(|fill| fill.slot == Slot::Steady).unwrap();
+        assert_eq!((fill.side.as_str(), fill.reason.as_str()), ("sell", reason));
+        assert!(outcome.decisions.iter().any(|row| row.slot == Slot::Steady
+            && row.note.contains("ai_buy_ignored_risk_exit")));
+    }
+}
+
+#[test]
+fn steady_sell_confirmation_uses_distinct_consecutive_quotes_and_ignores_ai_risk_words() {
+    let symbol = "600000.SH";
+    let mut db = store().with_steady_exit_confirmation(true);
+    buy(&mut db, "open-confirm", "2026-11-24", symbol);
+    let candidate = |id, time| {
+        let mut round = request(id, time, vec![quote(symbol, 1020, 1020)]);
+        round.advice = Some(serde_json::from_value(json!({
+            "confidence": 100, "mode": "deep", "suggestions": [
+                {"slot":"steady", "symbol":symbol, "side":"sell", "reason":"trailing_stop"},
+                {"slot":"aggressive", "symbol":symbol, "side":"sell"}
+            ]
+        })).unwrap());
+        round
+    };
+    let first = candidate("first", "2026-11-25T10:00:00+08:00");
+    let out = db.run_round(&first).unwrap();
+    assert!(out.trades.is_empty());
+    assert!(out.decisions.iter().any(|d| d.slot == Slot::Steady
+        && d.blocked_reason.as_deref() == Some("steady_sell_wait_confirm")));
+    assert!(db.run_round(&first).unwrap().round.idempotent);
+    for (id, time) in [
+        ("same-quote", "2026-11-25T02:00:00Z"),
+        ("after-gap", "2026-11-25T13:03:00+08:00"),
+        ("overnight", "2026-11-26T09:33:00+08:00"),
+    ] {
+        let out = db.run_round(&candidate(id, time)).unwrap();
+        assert!(!out.trades.iter().any(|t| t.slot == Slot::Steady));
+    }
+    // A clean decision between pending sells clears the earlier intention.
+    db.run_round(&request("clear", "2026-11-26T09:36:00+08:00",
+        vec![quote(symbol, 1020, 1020)])).unwrap();
+    let out = db.run_round(&candidate("first-again", "2026-11-26T09:39:00+08:00")).unwrap();
+    assert!(!out.trades.iter().any(|t| t.slot == Slot::Steady));
+    let out = db.run_round(&candidate("confirmed", "2026-11-26T09:42:00+08:00")).unwrap();
+    assert!(out.trades.iter().any(|t| t.slot == Slot::Steady && t.side == "sell"));
+}
+
+fn aggressive_sell_advice(symbol: &str) -> Advice {
+    serde_json::from_value(json!({
+        "confidence": 100, "mode": "deep", "suggestions": [
+            {"slot": "aggressive", "symbol": symbol, "side": "sell"}
+        ]
+    })).unwrap()
+}
+
+#[test]
+fn aggressive_ai_only_sell_waits_for_two_consecutive_rounds() {
+    let symbol = "600000.SH";
+    let mut db = store().with_steady_exit_confirmation(true);
+    buy(&mut db, "open", "2026-11-24", symbol);
+    for (id, time, ai_sell) in [
+        ("first", "2026-11-25T10:00:00+08:00", true),
+        ("clear", "2026-11-25T10:03:00+08:00", false),
+        ("first-again", "2026-11-25T10:06:00+08:00", true),
+        ("confirmed", "2026-11-25T10:09:00+08:00", true),
+    ] {
+        let mut round = request(id, time, vec![quote(symbol, 1_020, 1_020)]);
+        round.advice = ai_sell.then(|| aggressive_sell_advice(symbol));
+        let out = db.run_round(&round).unwrap();
+        let row = out.decisions.iter().find(|row| row.slot == Slot::Aggressive).unwrap();
+        assert!(!row.reached_threshold);
+        if id == "confirmed" {
+            assert!(row.blocked_reason.is_none());
+            assert!(out.trades.iter().any(|trade| trade.slot == Slot::Aggressive
+                && trade.side == "sell" && trade.reason == "ai_force_sell"));
+        } else {
+            assert!(out.trades.is_empty());
+            assert_eq!(row.blocked_reason.as_deref(), ai_sell.then_some("aggressive_ai_sell_wait_confirm"));
+        }
+    }
+}
+
+#[test]
+fn aggressive_risk_and_score_exits_do_not_wait_for_confirmation() {
+    let symbol = "600000.SH";
+    for (price, prev, peak, ai_sell, reached_threshold, reason) in [
+        (930, 930, None, true, false, "stop_or_take_profit"),
+        (1_040, 1_040, Some(1_110), true, false, "trailing_stop"),
+        (1_000, 1_080, None, false, true, "score_exit"),
+        (1_000, 1_080, None, true, true, "ai_force_sell"),
+    ] {
+        let mut db = store().with_steady_exit_confirmation(true);
+        buy(&mut db, "open", "2026-11-24", symbol);
+        db.conn.execute("UPDATE position SET peak_price_cents=? WHERE slot='aggressive'", [peak]).unwrap();
+        let mut round = request("exit", "2026-11-25T10:00:00+08:00", vec![quote(symbol, price, prev)]);
+        round.advice = ai_sell.then(|| aggressive_sell_advice(symbol));
+        let out = db.run_round(&round).unwrap();
+        let row = out.decisions.iter().find(|row| row.slot == Slot::Aggressive).unwrap();
+        assert_eq!(row.reached_threshold, reached_threshold, "{reason}: {row:?}");
+        assert!(row.blocked_reason.is_none(), "{reason}: {row:?}");
+        let fill = out.trades.iter().find(|trade| trade.slot == Slot::Aggressive).unwrap();
+        assert_eq!((fill.side.as_str(), fill.reason.as_str()), ("sell", reason));
+    }
+}
+
+#[test]
+fn steady_exit_confirmation_keeps_protective_exits_immediate_and_t_plus_one_intact() {
+    let symbol = "600000.SH";
+    for (price, prev, peak, reason) in [
+        (890, 940, None, "stop_or_take_profit"),
+        (1040, 1110, Some(1110), "trailing_stop"),
+    ] {
+        let mut db = store().with_steady_exit_confirmation(true);
+        buy(&mut db, "open", "2026-11-24", symbol);
+        db.conn.execute("UPDATE position SET peak_price_cents=?", [peak]).unwrap();
+        let quotes = vec![quote(symbol, price, prev)];
+        let same_day = db.run_round(&request("blocked", "2026-11-24T10:30:00+08:00",
+            quotes.clone())).unwrap();
+        assert!(!same_day.trades.iter().any(|t| t.slot == Slot::Steady && t.side == "sell"));
+        assert!(same_day.decisions.iter().any(|d| d.slot == Slot::Steady
+            && d.blocked_reason.as_deref() == Some("t_plus_one")));
+        let mut next = request("exit", "2026-11-25T10:30:00+08:00", quotes);
+        next.advice = Some(serde_json::from_value(json!({
+            "confidence": 100, "mode": "deep", "suggestions": [
+                {"slot":"steady", "symbol":symbol, "side":"buy", "target_weight_bps":1500}
+            ]
+        })).unwrap());
+        let outcome = db.run_round(&next).unwrap();
+        let fill = outcome.trades.iter().find(|t| t.slot == Slot::Steady).unwrap();
+        assert_eq!((fill.side.as_str(), fill.reason.as_str()), ("sell", reason));
+    }
+}
+
+#[test]
+fn steady_rotation_needs_the_same_victim_and_replacement_twice() {
+    let mut db = store().with_steady_exit_confirmation(true);
+    let holdings = ["600000.SH", "600001.SH", "600002.SH", "600003.SH", "600004.SH"];
+    db.run_round(&request("open", "2026-11-24T10:30:00+08:00",
+        holdings.iter().map(|s| strong_quote(s)).collect())).unwrap();
+    assert_eq!(db.account_view().unwrap().positions.iter()
+        .filter(|p| p.slot == Slot::Steady).count(), 5);
+    for (id, time, challenger) in [
+        ("first", "2026-11-25T10:00:00+08:00", "600005.SH"),
+        ("changed", "2026-11-25T10:03:00+08:00", "600006.SH"),
+        ("confirm", "2026-11-25T10:06:00+08:00", "600006.SH"),
+    ] {
+        let mut quotes: Vec<_> = holdings.iter().map(|s| {
+            let mut q = quote(s, 1017, 1020);
+            q.avg_volume = None;
+            let score = super::evaluate_quote(Some(&q), Slot::Steady, None, s).score;
+            assert!((-9..0).contains(&score), "fixture must be weak without triggering score exit: {score}");
+            q
+        }).collect();
+        quotes.push(strong_quote(challenger));
+        let out = db.run_round(&request(id, time, quotes)).unwrap();
+        if id == "confirm" {
+            assert!(out.trades.iter().any(|t| t.slot == Slot::Steady && t.reason == "rotation"));
+            assert!(out.trades.iter().any(|t| t.slot == Slot::Steady && t.side == "buy"
+                && t.symbol == challenger));
+        } else {
+            assert!(!out.trades.iter().any(|t| t.slot == Slot::Steady));
+            assert!(out.decisions.iter().any(|d| d.slot == Slot::Steady && d.symbol == challenger
+                && d.blocked_reason.as_deref() == Some("steady_rotation_wait_confirm")));
+        }
+    }
+}
+
+#[test]
+fn a_below_minimum_replacement_does_not_liquidate_a_holding() {
+    let mut db = store();
+    let holdings = ["600000.SH", "600001.SH", "600002.SH", "600003.SH", "600004.SH"];
+    db.run_round(&request(
+        "seed-rotation",
+        "2026-11-20T10:30:00+08:00",
+        holdings.iter().map(|symbol| strong_quote(symbol)).collect(),
+    ))
+    .unwrap();
+
+    let challenger = "600005.SH";
+    let mut quotes: Vec<_> = holdings
+        .iter()
+        .map(|symbol| {
+            let mut weak = quote(symbol, 1_017, 1_020);
+            weak.avg_volume = None;
+            weak
+        })
+        .collect();
+    quotes.push(strong_quote(challenger));
+    let mut round = request("tiny-replacement", "2026-11-23T10:00:00+08:00", quotes);
+    round.advice = Some(deep_buy_advice(challenger, 250));
+    let outcome = db.run_round(&round).unwrap();
+    assert!(outcome.decisions.iter().any(|decision| {
+        decision.slot == Slot::Steady
+            && decision.symbol == challenger
+            && decision.blocked_reason.as_deref() == Some("order_below_min_notional")
+    }));
+    assert!(!outcome.trades.iter().any(|trade| trade.slot == Slot::Steady));
+    assert_eq!(
+        outcome.account.positions.iter().filter(|position| position.slot == Slot::Steady).count(),
+        5
+    );
+}
+
+#[test]
+fn steady_rotation_buffer_uses_rule_score_and_does_not_freeze_an_empty_seat() {
+    let holdings = ["600000.SH", "600001.SH", "600002.SH", "600003.SH", "600004.SH"];
+    let challenger = "600005.SH";
+    for (confirmed, seats) in [(false, 5), (true, 5), (true, 4)] {
+        let mut db = store().with_steady_exit_confirmation(confirmed);
+        db.run_round(&request("open", "2026-11-24T10:30:00+08:00",
+            holdings[..seats].iter().map(|s| strong_quote(s)).collect())).unwrap();
+        for (id, time) in [("r1", "2026-11-25T10:00:00+08:00"), ("r2", "2026-11-25T10:03:00+08:00")] {
+            let mut quotes: Vec<_> = holdings[..seats].iter().map(|s| {
+                let q = quote(s, 1020, 1020);
+                assert!(super::evaluate_quote(Some(&q), Slot::Steady, None, s).score > 0);
+                q
+            }).collect();
+            quotes.push(strong_quote(challenger));
+            let mut r = request(id, time, quotes);
+            r.advice = Some(serde_json::from_value(json!({
+                "mode":"deep","confidence":100,
+                "suggestions":holdings[..seats].iter().map(|s| json!({
+                    "symbol":s,"slot":"steady","side":"hold","score_delta":-12
+                })).collect::<Vec<_>>()
+            })).unwrap());
+            let out = db.run_round(&r).unwrap();
+            let traded_challenger = out.trades.iter().any(|t| t.slot == Slot::Steady
+                && t.side == "buy" && t.symbol == challenger);
+            let rotated = out.trades.iter().any(|t| t.slot == Slot::Steady && t.reason == "rotation");
+            if confirmed && seats == 5 {
+                assert!(!traded_challenger && !rotated);
+                assert!(out.decisions.iter().any(|d| d.slot == Slot::Steady && d.symbol == challenger
+                    && d.blocked_reason.as_deref() == Some("steady_rotation_hold_buffer")));
+            } else if id == "r1" {
+                assert!(traded_challenger);
+                assert_eq!(rotated, seats == 5);
+            }
+        }
+    }
+}
+
+#[test]
+fn advice_score_delta_is_limited_to_its_slot() {
+    let q = strong_quote("600000.SH");
+    let apply = |items| apply_ai_advice("r", Some(serde_json::from_value(json!({
+        "confidence": 100, "mode": "deep", "suggestions": items
+    })).unwrap()));
+    let neutral = apply_ai_advice("r", None);
+    let single = apply(json!([{"slot": "aggressive", "symbol": q.symbol, "side": "hold", "score_delta": 12}]));
+    let both = apply(json!([
+        {"slot": "aggressive", "symbol": q.symbol, "side": "hold", "score_delta": 12},
+        {"slot": "steady", "symbol": q.symbol, "side": "hold", "score_delta": -7}
+    ]));
+    let score = |slot, advice| super::evaluate_quote(Some(&q), slot, Some(advice), &q.symbol).score;
+    for advice in [&single, &both] {
+        assert_eq!(score(Slot::Aggressive, advice), score(Slot::Aggressive, &neutral) + 12);
+    }
+    assert_eq!(score(Slot::Steady, &single), score(Slot::Steady, &neutral));
+    assert_eq!(score(Slot::Steady, &both), score(Slot::Steady, &neutral) - 7);
+}
+
+#[test]
+fn vwap_gate_uses_recovery_precision_and_persists_it_for_replay() {
+    for (precision, expected_side) in [(60, "hold"), (61, "buy")] {
+        let mut db = store();
+        let mut q = quote("600000.SH", 1038, 1000);
+        q.open_cents = Some(1046);
+        q.high_cents = Some(1080);
+        q.low_cents = Some(1010);
+        q.volume = Some(10_000);
+        q.amount_cents = Some(10_705_000);
+        q.volume_recovery_bps = Some(precision);
+        let mut next = request("vwap", "2026-11-20T10:30:00+08:00", vec![q]);
+        next.advice = Some(serde_json::from_value(json!({
+            "confidence": 100, "mode": "deep", "suggestions": [
+                {"slot": "aggressive", "symbol": "600000.SH", "side": "buy"}
+            ]
+        })).unwrap());
+        let outcome = db.run_round(&next).unwrap();
+        let signal = outcome.decisions.iter().find(|row| row.slot == Slot::Aggressive).unwrap();
+        assert_eq!(signal.side, expected_side, "{}", signal.note);
+        let stored = db.conn.query_row(
+            "SELECT volume_recovery_bps FROM quote_snapshot WHERE round_id='vwap'",
+            [], |row| row.get::<_, i64>(0),
+        ).unwrap();
+        assert_eq!(stored, precision);
+    }
 }
 
 /// A pullback that stays inside the give-up band keeps the holding: the peak

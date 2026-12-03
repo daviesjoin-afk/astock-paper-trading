@@ -21,8 +21,29 @@ use super::{
     decision::{AiApplication, DecisionSignal, FillBaseline, SignalBaseline, evaluate_quote,
               proposal_json, proposal_within_bounds},
     fee_cents, labels, split_initial_cash, validate_advice_shape,
-    decision::score_candidates_for_research,
+    decision::{is_st_or_delisting_name, score_candidates_for_research},
 };
+
+/// 2,000 yuan keeps the 5-yuan minimum buy commission at or below 0.25%.
+pub const MIN_BUY_NOTIONAL_CENTS: i64 = 200_000;
+pub const PARTIAL_TP_BPS: i64 = 600;
+
+pub fn probe_entry_budget_cents(
+    available: i64,
+    is_new_seat: bool,
+    main_force_state: Option<&str>,
+    full_market_round: bool,
+) -> i64 {
+    if full_market_round
+        && is_new_seat
+        && !matches!(main_force_state, Some("accumulation" | "markup"))
+        && available >= MIN_BUY_NOTIONAL_CENTS * 2
+    {
+        available / 2
+    } else {
+        available
+    }
+}
 
 #[derive(Debug)]
 pub enum IntradayError {
@@ -224,6 +245,7 @@ struct RoundMode<'a> {
     retain_full_audit: bool,
     /// How much of the stored result to return.
     readback: DecisionReadback,
+    steady_exit_confirmation: bool,
 }
 
 impl<'a> RoundMode<'a> {
@@ -234,6 +256,7 @@ impl<'a> RoundMode<'a> {
             input: SignalInput::Current,
             retain_full_audit: true,
             readback: DecisionReadback::Full,
+            steady_exit_confirmation: false,
         }
     }
 
@@ -364,6 +387,24 @@ pub struct RiskSummary {
     pub counters: Vec<RiskCounter>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MainForceSummary {
+    pub round_id: Option<String>,
+    pub counts: BTreeMap<String, u64>,
+    pub holdings: Vec<MainForceHolding>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MainForceHolding {
+    pub slot: String,
+    pub symbol: String,
+    pub name: Option<String>,
+    pub quantity: i64,
+    pub main_force_state: Option<String>,
+    pub vwap_distance_bps: Option<i64>,
+    pub pulse_volume_ratio_bps: Option<i64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EvolveRequest {
@@ -383,6 +424,7 @@ pub struct EvolveRequest {
 
 pub struct IntradayStore {
     pub conn: Connection,
+    steady_exit_confirmation: bool,
 }
 
 impl IntradayStore {
@@ -418,7 +460,7 @@ impl IntradayStore {
         // holding that space until the next restart. Cap the file so a
         // checkpoint can hand the pages back to the filesystem.
         conn.pragma_update(None, "journal_size_limit", 64 * 1024 * 1024)?;
-        let store = Self { conn };
+        let store = Self { conn, steady_exit_confirmation: false };
         store.migrate()?;
         Ok(store)
     }
@@ -429,7 +471,7 @@ impl IntradayStore {
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        let store = Self { conn };
+        let store = Self { conn, steady_exit_confirmation: false };
         // A read-only connection cannot run `migrate()`, so it accepts both the
         // current version and anything older: migrations so far are additive
         // (nullable columns, e.g. the schema-2 peak_price_cents), and old
@@ -448,6 +490,28 @@ impl IntradayStore {
             )));
         }
         Ok(store)
+    }
+
+    pub fn with_steady_exit_confirmation(mut self, enabled: bool) -> Self {
+        self.steady_exit_confirmation = enabled;
+        self
+    }
+
+    /// Reclaim unused pages on the writer outside trading hours.
+    pub fn compact(&self) -> IntradayResult<()> {
+        let checkpoint = || -> IntradayResult<()> {
+            let busy: i64 = self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                row.get(0)
+            })?;
+            if busy != 0 {
+                return Err(IntradayError::Conflict("compaction_checkpoint_busy".into()));
+            }
+            Ok(())
+        };
+        checkpoint()?;
+        self.conn.execute_batch("VACUUM")?;
+        // VACUUM itself writes to the WAL; flush it before returning.
+        checkpoint()
     }
 
     fn migrate(&self) -> IntradayResult<()> {
@@ -491,6 +555,17 @@ impl IntradayStore {
                 slot TEXT PRIMARY KEY,
                 cash_cents INTEGER NOT NULL CHECK(cash_cents >= 0)
             );
+            CREATE TABLE IF NOT EXISTS ledger_adjustment(
+                incident TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                cash_delta_cents INTEGER NOT NULL,
+                quantity_delta INTEGER NOT NULL,
+                recorded_at TEXT NOT NULL,
+                evidence TEXT NOT NULL,
+                PRIMARY KEY(incident, symbol),
+                CHECK((symbol = '' AND cash_delta_cents <> 0 AND quantity_delta = 0)
+                   OR (symbol <> '' AND cash_delta_cents = 0 AND quantity_delta <> 0))
+            );
             CREATE TABLE IF NOT EXISTS position(
                 slot TEXT NOT NULL,
                 symbol TEXT NOT NULL,
@@ -529,6 +604,7 @@ impl IntradayStore {
                 limit_down_cents INTEGER,
                 volume INTEGER,
                 amount INTEGER,
+                volume_recovery_bps INTEGER,
                 quote_time TEXT NOT NULL,
                 fetched_at TEXT NOT NULL,
                 PRIMARY KEY(round_id, symbol)
@@ -618,16 +694,21 @@ impl IntradayStore {
         // A database created before quote names existed keeps its historical
         // rows NULL. Add the display column only when it is actually missing;
         // re-opening a migrated database is a no-op.
-        let has_quote_name: bool = {
+        let quote_columns = {
             let mut statement = self.conn.prepare("PRAGMA table_info(quote_snapshot)")?;
-            let columns = statement
+            let names = statement
                 .query_map([], |row| row.get::<_, String>(1))?
                 .collect::<Result<Vec<_>, _>>()?;
-            columns.iter().any(|column| column == "name")
+            names
         };
-        if !has_quote_name {
+        if !quote_columns.iter().any(|column| column == "name") {
             self.conn
                 .execute_batch("ALTER TABLE quote_snapshot ADD COLUMN name TEXT;")?;
+        }
+        if !quote_columns.iter().any(|column| column == "volume_recovery_bps") {
+            self.conn.execute_batch(
+                "ALTER TABLE quote_snapshot ADD COLUMN volume_recovery_bps INTEGER;",
+            )?;
         }
         // Schema 2: the trailing stop needs a per-holding peak price. The
         // column is nullable so the migration is additive; a database that has
@@ -715,6 +796,7 @@ impl IntradayStore {
             "DELETE FROM decision; \
              DELETE FROM quote_snapshot; \
              DELETE FROM trade; \
+             DELETE FROM ledger_adjustment; \
              DELETE FROM equity_point; \
              DELETE FROM ai_observation; \
              DELETE FROM evolution; \
@@ -866,8 +948,9 @@ impl IntradayStore {
     fn run_in_mode(
         &mut self,
         request: &RunRoundRequest,
-        mode: RoundMode<'_>,
+        mut mode: RoundMode<'_>,
     ) -> IntradayResult<RoundExecution> {
+        mode.steady_exit_confirmation = self.steady_exit_confirmation;
         validate_round_request(request)?;
         if let Some(outcome) = self.stored_round_execution(&request.round_id, mode.readback)? {
             return Ok(mark_idempotent(outcome));
@@ -898,29 +981,10 @@ impl IntradayStore {
             &mut books,
             &mode,
         )?;
-        // Refuse to commit a round whose own writes disagree with the ledger.
-        //
-        // `reconcile()` existed but nothing ran it, so the 2026-11-16..12-01
-        // ledger accumulated three disagreements (a 620.11 CNY cash gap plus a
-        // phantom 2,700-share holding and a phantom -3,600-share sale) that
-        // only surfaced two weeks later, in a manual audit. Checking here is
-        // the difference between "a bad round is rejected" and "a bad round
-        // poisons the book forever": the append-only trade table has no way
-        // back, and the cash drift is invisible in the console because it is
-        // only ever compared against itself.
-        //
-        // Only the invariants a round can actually break are enforced. A drift
-        // that already exists (from before this guard) would otherwise make
-        // every future round fail, which converts a data problem into an
-        // outage; those are reported by `/v2/live/reconcile` and the probe, and
-        // repaired by an explicit audited fix, not silently by the kernel.
-        let drifted = reconcile_ledger(&transaction)?;
-        let introduced: Vec<_> = drifted
-            .iter()
-            .filter(|issue| !is_known_pre_guard_drift(issue))
-            .collect();
-        if !introduced.is_empty() {
-            let detail = introduced
+        // Trades and any audited historical corrections must reconcile before commit.
+        let issues = reconcile_ledger(&transaction)?;
+        if !issues.is_empty() {
+            let detail = issues
                 .iter()
                 .map(|issue| {
                     format!(
@@ -1526,6 +1590,79 @@ impl IntradayStore {
         Ok(out)
     }
 
+    /// Count each symbol once and show the current holdings' own slot signals.
+    pub fn latest_main_force_summary(&self) -> IntradayResult<MainForceSummary> {
+        // The round, counts and holdings must come from the same SQLite snapshot.
+        let snapshot = self.conn.unchecked_transaction()?;
+        let round_id: Option<String> = snapshot
+            .query_row(
+                "SELECT round_id FROM round WHERE round_id NOT LIKE '%-close' \
+                 ORDER BY julianday(started_at) DESC, started_at DESC, round_id DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(round_id) = round_id else {
+            return Ok(MainForceSummary::default());
+        };
+
+        let mut counts = ["accumulation", "markup", "washout", "distribution", "neutral"]
+            .into_iter()
+            .map(|state| (state.to_owned(), 0))
+            .collect::<BTreeMap<_, u64>>();
+        // Prefer steady when both slots have a decision; still count symbols
+        // present in only one slot. Inert {} rows have no state and are neutral.
+        let mut statement = snapshot.prepare(
+            "WITH ranked AS (
+                SELECT factors_json,
+                       ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY slot = 'steady' DESC, slot) AS rank
+                FROM decision WHERE round_id = ?1
+             )
+             SELECT json_extract(factors_json, '$.main_force_state') AS state, COUNT(*)
+             FROM ranked WHERE rank = 1 GROUP BY state",
+        )?;
+        for row in statement.query_map([&round_id], |row| {
+            Ok((row.get::<_, Option<String>>(0)?, row.get::<_, u64>(1)?))
+        })? {
+            let (state, count) = row?;
+            let state = state
+                .filter(|state| counts.contains_key(state))
+                .unwrap_or_else(|| "neutral".to_owned());
+            *counts.entry(state).or_default() += count;
+        }
+
+        let mut statement = snapshot.prepare(
+            "SELECT p.slot, p.symbol, q.name, p.quantity,
+                    CASE WHEN d.factors_json IS NOT NULL THEN
+                        COALESCE(json_extract(d.factors_json, '$.main_force_state'), 'neutral')
+                    END,
+                    json_extract(d.factors_json, '$.vwap_distance_bps'),
+                    json_extract(d.factors_json, '$.pulse_volume_ratio_bps')
+             FROM position p
+             LEFT JOIN decision d ON d.round_id = ?1 AND d.slot = p.slot AND d.symbol = p.symbol
+             LEFT JOIN quote_snapshot q ON q.round_id = ?1 AND q.symbol = p.symbol
+             WHERE p.quantity > 0 ORDER BY p.slot, p.symbol",
+        )?;
+        let holdings = statement
+            .query_map([&round_id], |row| {
+                Ok(MainForceHolding {
+                    slot: row.get(0)?,
+                    symbol: row.get(1)?,
+                    name: row.get(2)?,
+                    quantity: row.get(3)?,
+                    main_force_state: row.get(4)?,
+                    vwap_distance_bps: row.get(5)?,
+                    pulse_volume_ratio_bps: row.get(6)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(MainForceSummary {
+            round_id: Some(round_id),
+            counts,
+            holdings,
+        })
+    }
+
     /// Compute real-time cross-sectional market sentiment from the newest round's snapshot.
     pub fn latest_sentiment(&self) -> IntradayResult<super::MarketSentiment> {
         let latest: Option<(String, String)> = self
@@ -1559,6 +1696,7 @@ impl IntradayStore {
                 limit_down_cents: row.get(8)?,
                 volume: row.get(9)?,
                 avg_volume: None,
+                pulse_volume_ratio_bps: None,
                 volume_recovery_bps: None,
                 amount_cents: row.get(10)?,
                 tradable: Some(true),
@@ -1627,58 +1765,6 @@ pub struct LedgerInconsistency {
     pub subject: String,
 }
 
-/// Drift that already existed before the commit-time guard, and that the guard
-/// must therefore let through.
-///
-/// This is a **sealed** list, not a tolerance. Each entry names one exact
-/// disagreement (kind + subject + both numbers) that was audited by hand on
-/// 2026-12-01 against the 6.09 GB baseline snapshot, so the guard can protect
-/// every future round without turning a pre-existing data problem into a
-/// permanent outage. It must never grow: a new entry means a new bug, and the
-/// correct response to a new bug is to fix the write path, not to bless the
-/// damage.
-///
-/// The three entries below are one incident, not three:
-///
-/// * The account's cash is 620.11 CNY *lower* than replaying its own fills
-///   says, on the single round `2026-11-17-013010`. That round debited the
-///   aggressive book for a 3,600-share sale it never bought, so the position
-///   vanished and the proceeds were credited net of a cost basis the book had
-///   already paid.
-/// * `300010.SZ` is that phantom sale: -3,600 shares with no buy behind it.
-/// * `000153.SZ` is the reverse: a 2,700-share buy that was paid for, never
-///   sold, and then dropped from `position` with no trade row recording it.
-///
-/// Repairing them is a separate, audited correction (the cash gap and the two
-/// phantom positions are written back with explicit `void:` trade rows), after
-/// which this list must be emptied -- the guard asserting it sees nothing is
-/// what makes the repair verifiable.
-///
-/// Entries are stored as the **gap** (`rebuilt - stored`), not as the two
-/// absolute numbers, because that is the part a new round cannot change: every
-/// fill moves `stored` and `rebuilt` by the same amount, so the gap is the
-/// invariant that identifies this specific incident. Matching on absolutes
-/// would have matched for exactly one round and then silently stopped.
-const KNOWN_PRE_GUARD_DRIFT: &[(&str, &str, i64)] = &[
-    // rebuilt (3,601,773) - stored (3,539,762)
-    ("cash_mismatch", "", 62_011),
-    ("position_missing", "000153.SZ", 2_700),
-    ("position_missing", "300010.SZ", -3_600),
-];
-
-/// Whether this disagreement is one of the hand-audited pre-guard ones.
-///
-/// A free function rather than a method: the commit path calls it while the
-/// connection is mutably borrowed by an open transaction, so an `&self` method
-/// there does not compile. Comparing the gap rather than the absolutes is the
-/// point -- see `KNOWN_PRE_GUARD_DRIFT`.
-fn is_known_pre_guard_drift(issue: &LedgerInconsistency) -> bool {
-    let gap = issue.rebuilt.saturating_sub(issue.stored);
-    KNOWN_PRE_GUARD_DRIFT.iter().any(|(kind, subject, known_gap)| {
-        issue.kind == *kind && issue.subject == *subject && gap == *known_gap
-    })
-}
-
 impl IntradayStore {
     /// Replay the ledger and report every place it disagrees with itself.
     ///
@@ -1726,7 +1812,31 @@ fn reconcile_ledger(conn: &impl ConnLike) -> IntradayResult<Vec<LedgerInconsiste
             .collect::<Result<Vec<_>, _>>()?;
         // Cash: start from the initial balance and replay every fill. Buys cost
         // notional plus fee, sells return notional minus fee.
+        // Corrections account for gaps in archived history without inventing fills.
+        // Read-only research may still open snapshots made before this table existed.
+        let has_adjustments: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_adjustment')",
+            [],
+            |row| row.get(0),
+        )?;
         let mut cash = account.initial_cash_cents;
+        let mut ledger = BTreeMap::<String, i64>::new();
+        if has_adjustments {
+            let mut statement = conn.prepare(
+                "SELECT symbol, cash_delta_cents, quantity_delta FROM ledger_adjustment",
+            )?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let symbol: String = row.get(0)?;
+                let cash_delta: i64 = row.get(1)?;
+                let quantity_delta: i64 = row.get(2)?;
+                cash = cash.saturating_add(cash_delta);
+                if !symbol.is_empty() {
+                    let entry = ledger.entry(symbol).or_default();
+                    *entry = entry.saturating_add(quantity_delta);
+                }
+            }
+        }
         for (_, side, quantity, price_cents, fee_cents) in &fills {
             let gross = quantity.saturating_mul(*price_cents);
             cash = if side == "buy" {
@@ -1759,7 +1869,6 @@ fn reconcile_ledger(conn: &impl ConnLike) -> IntradayResult<Vec<LedgerInconsiste
         // can sit in both slot books at once, so the comparison is per symbol
         // across all books -- taking the ledger once per book would report the
         // second book as an orphan.
-        let mut ledger: BTreeMap<String, i64> = BTreeMap::new();
         for (symbol, side, quantity, _, _) in &fills {
             let entry = ledger.entry(symbol.clone()).or_insert(0);
             *entry = if side == "buy" {
@@ -1876,7 +1985,7 @@ fn store_quote_snapshot(
     transaction.execute(
         "INSERT INTO quote_snapshot(round_id, symbol, name, price_cents, prev_close_cents, \
          open_cents, high_cents, low_cents, limit_up_cents, limit_down_cents, \
-         volume, amount, quote_time, fetched_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+         volume, amount, volume_recovery_bps, quote_time, fetched_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         params![
             request.round_id,
             quote.symbol,
@@ -1890,11 +1999,47 @@ fn store_quote_snapshot(
             quote.limit_down_cents,
             quote.volume,
             quote.amount_cents,
+            quote.volume_recovery_bps,
             request.quote_time,
             started_at
         ],
     )?;
     Ok(())
+}
+
+// Persist only the preceding round's intentions inside its existing snapshot.
+// Older snapshots (and rollback binaries) ignore this field; no schema change.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct ExitIntent {
+    sells: BTreeSet<String>,
+    rotation: Option<(String, String)>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    aggressive_ai_sells: BTreeSet<String>,
+}
+
+const EXIT_INTENT_KEY: &str = "_steady_exit_intent";
+
+fn previous_exit_intent(
+    transaction: &Transaction<'_>,
+    quote_time: &str,
+) -> IntradayResult<ExitIntent> {
+    let prior: Option<(String, Option<String>)> = transaction.query_row(
+        "SELECT finished_at, json_extract(account_json, '$._steady_exit_intent') \
+         FROM round ORDER BY rowid DESC LIMIT 1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    let Some((prior_time, Some(intent))) = prior else { return Ok(ExitIntent::default()) };
+    let same_day = quote_day(quote_time).zip(quote_day(&prior_time))
+        .is_some_and(|(a, b)| a == b);
+    let gap = chrono::DateTime::parse_from_rfc3339(quote_time).ok()
+        .zip(chrono::DateTime::parse_from_rfc3339(&prior_time).ok())
+        .map(|(a, b)| (a - b).num_seconds());
+    // Don't count repeated snapshots, the lunch break or an overnight gap.
+    if !same_day || !gap.is_some_and(|secs| (60..=420).contains(&secs)) {
+        return Ok(ExitIntent::default());
+    }
+    Ok(serde_json::from_str(&intent).unwrap_or_default())
 }
 
 fn run_round_tx(
@@ -2046,8 +2191,19 @@ fn run_round_tx(
         score(&neutral)
     });
     if retain_full_audit {
+        let held_symbols: BTreeSet<_> = books.iter()
+            .flat_map(|book| book.positions.iter())
+            .filter(|position| position.quantity > 0)
+            .map(|position| position.symbol.as_str())
+            .collect();
         for signal in &signals {
-            store_decision(transaction, signal, created_at)?;
+            store_decision(
+                transaction,
+                signal,
+                ai,
+                created_at,
+                held_symbols.contains(signal.symbol.as_str()),
+            )?;
         }
     }
 
@@ -2059,7 +2215,11 @@ fn run_round_tx(
         marks: &marks,
         created_at,
     };
-    let trades = execute_signals(&context, &signals, books)?;
+    let mut confirmation = mode.steady_exit_confirmation
+        .then(|| previous_exit_intent(transaction, finished_at))
+        .transpose()?
+        .map(|prior| (prior, ExitIntent::default()));
+    let trades = execute_signals(&context, &signals, books, confirmation.as_mut())?;
     let mut ai_audit = ai.clone();
     if let Some(baseline) = &baseline {
         let sides: BTreeMap<_, _> = baseline
@@ -2160,6 +2320,24 @@ fn run_round_tx(
         Some(&request.round_id),
     );
     set_daily_pnl(transaction, &mut account_view)?;
+    let account_json = if let Some((_, mut current)) = confirmation {
+        // A different order may already have removed the position this round.
+        current.sells.retain(|symbol| books[slot_index(Slot::Steady)].positions.iter()
+            .any(|position| &position.symbol == symbol));
+        current.aggressive_ai_sells.retain(|symbol| books[slot_index(Slot::Aggressive)].positions.iter()
+            .any(|position| &position.symbol == symbol));
+        if current.rotation.as_ref().is_some_and(|(victim, _)| {
+            !books[slot_index(Slot::Steady)].positions.iter()
+                .any(|position| &position.symbol == victim)
+        }) {
+            current.rotation = None;
+        }
+        let mut snapshot = serde_json::to_value(&account_view)?;
+        snapshot[EXIT_INTENT_KEY] = serde_json::to_value(current)?;
+        serde_json::to_string(&snapshot)?
+    } else {
+        serde_json::to_string(&account_view)?
+    };
     transaction.execute(
         "INSERT INTO round(round_id, started_at, finished_at, quote_count, trade_count, \
          ai_ok, ai_error, equity_cents, regime, note, account_json) \
@@ -2175,7 +2353,7 @@ fn run_round_tx(
             equity_cents,
             regime,
             note,
-            serde_json::to_string(&account_view)?
+            account_json
         ],
     )?;
     transaction.execute(
@@ -2239,39 +2417,29 @@ fn run_round_tx(
 
 /// The factor payload persisted with one decision.
 ///
-/// A round scores 5 219 symbols for two slots, and the overwhelming majority
-/// are `hold` (no order). Storing the full 12-field `FactorBreakdown` for every
-/// hold row cost 265 MB in a single day. Only a decision that actually produced
-/// an order keeps the complete factors; a hold keeps the handful of numbers a
-/// reader needs to see *why* the score was where it was. Nothing is dropped
-/// that the console or the per-symbol archive displays, and a hold row still
-/// answers "what did it score, against what threshold, and which components
-/// carried it".
-fn decision_factors_json(signal: &DecisionSignal) -> IntradayResult<String> {
-    let holds = signal.side == "hold";
-    if !holds {
-        return Ok(serde_json::to_string(&signal.factors)?);
-    }
-    let factors = &signal.factors;
-    // `score` and `threshold` are their own columns on this row, so repeating
-    // them here would only inflate the archive. What a reader cannot get from
-    // the row itself is *which* components produced the score, so those stay.
-    let compact = serde_json::json!({
-        "compact": true,
-        "momentum_prev_close_bps": factors.momentum_prev_close_bps,
-        "intraday_position_bps": factors.intraday_position_bps,
-        "trend_bps": factors.trend_bps,
-        "amplitude_bps": factors.amplitude_bps,
-        "notes": factors.notes,
-    });
-    Ok(serde_json::to_string(&compact)?)
-}
-
 fn store_decision(
     transaction: &Transaction<'_>,
     signal: &DecisionSignal,
+    ai: &AiApplication,
     created_at: &str,
+    is_held: bool,
 ) -> IntradayResult<()> {
+    // Most rows are inert watches. The score and threshold remain in their
+    // own columns; keep full factors wherever there is a decision to audit.
+    // Unlike the round-wide ai_applied flag, a matching suggestion is
+    // specific to this symbol and slot. AI blocks already have a reason.
+    let factors_json = if signal.side == "hold"
+        && signal.blocked_reason.is_none()
+        && !signal.reached_threshold
+        && !is_held
+        && !ai.active_suggestions().iter().any(|item| {
+            item.symbol == signal.symbol && item.matches_slot(signal.slot)
+        })
+    {
+        "{}".to_string()
+    } else {
+        serde_json::to_string(&signal.factors)?
+    };
     transaction.execute(
         "INSERT INTO decision(round_id, slot, symbol, score, threshold, reached_threshold, \
          side, blocked_reason, ai_bias, ai_confidence, ai_applied, factors_json, note, created_at) \
@@ -2288,7 +2456,7 @@ fn store_decision(
             signal.ai_bias,
             signal.ai_confidence,
             signal.ai_applied as i64,
-            decision_factors_json(signal)?,
+            factors_json,
             bounded_text(&signal.note, MAX_REASON_CHARS),
             created_at
         ],
@@ -2316,8 +2484,9 @@ fn swap_margin_bps(slot: Slot) -> i64 {
 /// Only a holding that can actually be sold today is eligible: T+1 makes the
 /// shares bought this session untouchable, so a name bought an hour ago is not
 /// a candidate no matter how weak it looks. Among the sellable ones, the
-/// weakest by live score loses -- that is the whole ranking, deliberately
-/// simple, because the kernel's score is already the thing being compared.
+/// weakest eligible holding loses. In steady stability mode a holding with
+/// a non-negative rule score still qualifies to stay: being outranked does
+/// not by itself weaken it. The optional cache is per round, not persistent.
 ///
 /// Returns the symbol rather than a `&Position` on purpose: the caller goes on
 /// to mutate the same book, and a borrowed position would keep it immutably
@@ -2328,12 +2497,14 @@ fn swap_out_candidate(
     advice: &AiApplication,
     quote_by_symbol: &BTreeMap<&str, &Quote>,
     marks: &BTreeMap<String, i64>,
-    margin_bps: i64,
+    steady_hold_scores: &mut Option<BTreeMap<String, i64>>,
     already_swapped: bool,
-) -> Option<String> {
+) -> Result<String, &'static str> {
     if already_swapped {
-        return None;
+        return Err("max_positions");
     }
+    let margin = swap_margin_bps(challenger.slot);
+    let mut inside_buffer = false;
     let mut weakest: Option<(String, i64)> = None;
     for position in &book.positions {
         if position.quantity <= 0 {
@@ -2356,14 +2527,29 @@ fn swap_out_candidate(
         // points to one side of the comparison, so with the 20-point steady
         // margin a challenger scoring 40 points worse could displace a holding.
         let held = evaluate_quote(Some(quote), challenger.slot, Some(advice), &position.symbol);
-        if challenger.score - held.score <= margin_bps.max(0) {
+        if challenger.score - held.score <= margin {
             continue;
+        }
+        if challenger.slot == Slot::Steady
+            && let Some(scores) = steady_hold_scores.as_mut()
+        {
+            let rule_score = *scores.entry(position.symbol.clone()).or_insert_with(|| {
+                evaluate_quote(Some(quote), Slot::Steady, None, &position.symbol).score
+            });
+            if rule_score >= 0 {
+                inside_buffer = true;
+                continue;
+            }
         }
         if weakest.as_ref().is_none_or(|(_, score)| held.score < *score) {
             weakest = Some((position.symbol.clone(), held.score));
         }
     }
-    weakest.map(|(symbol, _)| symbol)
+    weakest.map(|(symbol, _)| symbol).ok_or(if inside_buffer {
+        "steady_rotation_hold_buffer"
+    } else {
+        "max_positions"
+    })
 }
 
 /// The immutable facts one round passes to every step that touches it.
@@ -2385,6 +2571,7 @@ fn execute_signals(
     context: &RoundContext<'_>,
     signals: &[DecisionSignal],
     books: &mut [SlotBook; 2],
+    mut confirmation: Option<&mut (ExitIntent, ExitIntent)>,
 ) -> IntradayResult<Vec<TradeRecord>> {
     // Destructuring a reference yields references to references; the helpers
     // below want the values, so the loop rebinds them once here.
@@ -2454,6 +2641,32 @@ fn execute_signals(
             record_skip(transaction, signal, "limit_down_sealed", &mut notes)?;
             continue;
         }
+        if !signal.risk_exit
+            && let Some((prior, current)) = confirmation.as_deref_mut()
+        {
+            let pending = match signal.slot {
+                Slot::Steady => Some((
+                    &prior.sells, &mut current.sells, "steady_sell_wait_confirm",
+                )),
+                Slot::Aggressive
+                    if !signal.reached_threshold && signal.note.contains("ai_force_sell") =>
+                {
+                    Some((
+                        &prior.aggressive_ai_sells,
+                        &mut current.aggressive_ai_sells,
+                        "aggressive_ai_sell_wait_confirm",
+                    ))
+                }
+                Slot::Aggressive => None,
+            };
+            if let Some((prior_sells, current_sells, reason)) = pending
+                && !prior_sells.contains(&signal.symbol)
+            {
+                current_sells.insert(signal.symbol.clone());
+                record_skip(transaction, signal, reason, &mut notes)?;
+                continue;
+            }
+        }
         let notional = quantity * quote.price_cents;
         let fee = fee_cents("sell", notional)?;
         if fee > notional {
@@ -2496,6 +2709,63 @@ fn execute_signals(
         )?;
     }
 
+    // A position can be sold at most once per round, including rotations.
+    let mut sold_this_round: BTreeSet<(Slot, String)> = read_trades_tx(transaction, &request.round_id)?
+        .into_iter()
+        .filter(|trade| trade.side == "sell")
+        .map(|trade| (trade.slot, trade.symbol))
+        .collect();
+    for book in books.iter_mut() {
+        for position in book.positions.clone() {
+            if sold_this_round.contains(&(book.slot, position.symbol.clone()))
+                || position.sellable_quantity < 200
+                || position.avg_cost_cents <= 0
+            {
+                continue;
+            }
+            let Some(quote) = quote_by_symbol.get(position.symbol.as_str()).copied() else {
+                continue;
+            };
+            if !quote.can_sell() || quote.validate().is_err() {
+                continue;
+            }
+            let pnl_bps = (i128::from(quote.price_cents) - i128::from(position.avg_cost_cents))
+                * 10_000 / i128::from(position.avg_cost_cents);
+            if pnl_bps < i128::from(PARTIAL_TP_BPS)
+                || super::decision::factor_breakdown(quote).main_force_state.as_deref() == Some("markup")
+            {
+                continue;
+            }
+            let already_trimmed: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM trade WHERE slot=?1 AND symbol=?2 \
+                 AND reason='partial_take_profit' AND id > COALESCE(\
+                 (SELECT MAX(id) FROM trade WHERE slot=?1 AND symbol=?2 AND side='buy'), 0))",
+                params![book.slot.as_str(), position.symbol],
+                |row| row.get(0),
+            )?;
+            if already_trimmed {
+                continue;
+            }
+            let half_qty = position.sellable_quantity.min(position.quantity) / 2 / 100 * 100;
+            if half_qty < 100 {
+                continue;
+            }
+            let notional = half_qty * quote.price_cents;
+            let fee = fee_cents("sell", notional)?;
+            if fee > notional {
+                continue;
+            }
+            apply_sell(book, &position.symbol, half_qty, quote.price_cents, fee, created_at)?;
+            transaction.execute(
+                "INSERT INTO trade(round_id, slot, symbol, side, quantity, price_cents, fee_cents, \
+                 reason, ai_applied, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                params![request.round_id, book.slot.as_str(), position.symbol, "sell", half_qty,
+                    quote.price_cents, fee, "partial_take_profit", 0, created_at],
+            )?;
+            sold_this_round.insert((book.slot, position.symbol));
+        }
+    }
+
     // Buys are ordered by score, then symbol/slot for deterministic ties.
     let full_market_round = request.quotes.len() >= 100;
     let sentiment_max_exposure_bps = if full_market_round {
@@ -2535,6 +2805,7 @@ fn execute_signals(
     // round trip costs. One swap per slot per round keeps turnover bounded and
     // the cap intact.
     let mut swaps: BTreeSet<Slot> = BTreeSet::new();
+    let mut steady_hold_scores = confirmation.is_some().then(BTreeMap::new);
     for signal in buys {
         let Some(quote) = quote_by_symbol.get(signal.symbol.as_str()).copied() else {
             continue;
@@ -2544,6 +2815,15 @@ fn execute_signals(
         }
         let index = slot_index(signal.slot);
         let mut notes: Vec<String> = signal.note.split("; ").map(str::to_string).collect();
+        if sold_this_round.contains(&(signal.slot, signal.symbol.clone())) {
+            record_skip(transaction, signal, "sold_this_round", &mut notes)?;
+            continue;
+        }
+        // Forward replay can execute a prior signal against a newly renamed stock.
+        if is_st_or_delisting_name(quote.name.as_deref()) {
+            record_skip(transaction, signal, "st_or_delisting", &mut notes)?;
+            continue;
+        }
         if is_morning_cooldown && quote.prev_close_cents > 0 {
             let chg_bps = (quote.price_cents - quote.prev_close_cents) * 10_000 / quote.prev_close_cents;
             let fading_open = quote.open_cents.is_some_and(|o| quote.price_cents < o);
@@ -2568,6 +2848,7 @@ fn execute_signals(
         // five for twelve rounds, with 102 fills taking that path. A weight says
         // how much of one name to hold; it does not say how many names the slot
         // may hold.
+        let mut rotation = None;
         if books[index]
             .positions
             .iter()
@@ -2580,10 +2861,14 @@ fn execute_signals(
                 ai,
                 quote_by_symbol,
                 marks,
-                swap_margin_bps(signal.slot),
+                &mut steady_hold_scores,
                 swaps.contains(&signal.slot),
             ) {
-                Some(victim_symbol) => {
+                Ok(victim_symbol) => {
+                    if sold_this_round.contains(&(signal.slot, victim_symbol.clone())) {
+                        record_skip(transaction, signal, "sold_this_round", &mut notes)?;
+                        continue;
+                    }
                     let Some(victim_quote) = quote_by_symbol.get(victim_symbol.as_str()).copied()
                     else {
                         record_skip(transaction, signal, "max_positions", &mut notes)?;
@@ -2612,41 +2897,41 @@ fn execute_signals(
                         record_skip(transaction, signal, "max_positions", &mut notes)?;
                         continue;
                     }
+                    if signal.slot == Slot::Steady
+                        && let Some((prior, current)) = confirmation.as_deref_mut()
+                    {
+                        let pair = (victim_symbol.clone(), signal.symbol.clone());
+                        // Only the highest-ranked eligible replacement counts.
+                        if current.rotation.is_some() || prior.rotation.as_ref() != Some(&pair) {
+                            current.rotation.get_or_insert(pair);
+                            record_skip(transaction, signal, "steady_rotation_wait_confirm", &mut notes)?;
+                            continue;
+                        }
+                    }
+                    // Size against the proceeds without selling the incumbent
+                    // unless the replacement can actually be bought.
+                    let mut rotated_book = books[index].clone();
                     apply_sell(
-                        &mut books[index],
+                        &mut rotated_book,
                         &victim_symbol,
                         quantity,
                         victim_quote.price_cents,
                         fee,
                         created_at,
                     )?;
-                    transaction.execute(
-                        "INSERT INTO trade(round_id, slot, symbol, side, quantity, price_cents, \
-                         fee_cents, reason, ai_applied, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                        params![
-                            request.round_id,
-                            signal.slot.as_str(),
-                            victim_symbol,
-                            "sell",
-                            quantity,
-                            victim_quote.price_cents,
-                            fee,
-                            "rotation",
-                            0,
-                            created_at
-                        ],
-                    )?;
-                    notes.push(format!("rotation_out:{victim_symbol}"));
-                    swaps.insert(signal.slot);
+                    rotation = Some((rotated_book, victim_quote, quantity, fee));
                 }
-                None => {
-                    record_skip(transaction, signal, "max_positions", &mut notes)?;
+                Err(reason) => {
+                    record_skip(transaction, signal, reason, &mut notes)?;
                     continue;
                 }
             }
         }
+        let buy_book = rotation
+            .as_ref()
+            .map_or(&books[index], |(book, ..)| book);
         let (single_bps, cash_floor_bps) = signal.slot.risk_bps();
-        let slot_equity = slot_equity(&books[index], marks)?;
+        let slot_equity = slot_equity(buy_book, marks)?;
         let sentiment_cash_floor = if full_market_round {
             let cap_bps = if signal.slot == Slot::Steady {
                 sentiment_max_exposure_bps.min(8_500)
@@ -2657,7 +2942,7 @@ fn execute_signals(
         } else {
             slot_equity * cash_floor_bps / 10_000
         };
-        let current_value = books[index]
+        let current_value = buy_book
             .positions
             .iter()
             .find(|item| item.symbol == signal.symbol)
@@ -2677,14 +2962,14 @@ fn execute_signals(
             let target_bps = target_bps.min(single_bps);
             let target_value = slot_equity * target_bps / 10_000;
             let spendable_cash = if full_market_round {
-                (books[index].cash_cents - sentiment_cash_floor).max(0)
+                (buy_book.cash_cents - sentiment_cash_floor).max(0)
             } else {
-                books[index].cash_cents
+                buy_book.cash_cents
             };
             (target_value - current_value).min(spendable_cash)
         } else {
             let single_limit = slot_equity * single_bps / 10_000;
-            (single_limit - current_value).min(books[index].cash_cents - sentiment_cash_floor)
+            (single_limit - current_value).min(buy_book.cash_cents - sentiment_cash_floor)
         };
         if available <= 0 {
             record_skip(transaction, signal, "cash_budget", &mut notes)?;
@@ -2705,6 +2990,12 @@ fn execute_signals(
                 .clamp(-9_000, 2_000);
         }
         let ai_sizing = ai.ai_ok() && suggestion_weight != 0;
+        let available = probe_entry_budget_cents(
+            available,
+            buy_book.positions.iter().all(|position| position.symbol != signal.symbol),
+            signal.factors.main_force_state.as_deref(),
+            full_market_round,
+        );
         let quantity = plan_buy_quantity(
             available,
             quote.price_cents,
@@ -2715,9 +3006,33 @@ fn execute_signals(
             continue;
         }
         let notional = quantity * quote.price_cents;
-        let fee = fee_cents("buy", notional)?;
-        if notional + fee > books[index].cash_cents {
+        if notional < MIN_BUY_NOTIONAL_CENTS {
+            record_skip(transaction, signal, "order_below_min_notional", &mut notes)?;
             continue;
+        }
+        let fee = fee_cents("buy", notional)?;
+        if notional + fee > buy_book.cash_cents {
+            continue;
+        }
+        if let Some((rotated_book, victim_quote, sell_quantity, sell_fee)) = rotation {
+            books[index] = rotated_book;
+            transaction.execute(
+                "INSERT INTO trade(round_id, slot, symbol, side, quantity, price_cents, \
+                 fee_cents, reason, ai_applied, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                params![
+                    request.round_id,
+                    signal.slot.as_str(),
+                    victim_quote.symbol,
+                    "sell",
+                    sell_quantity,
+                    victim_quote.price_cents,
+                    sell_fee,
+                    "rotation",
+                    0,
+                    created_at
+                ],
+            )?;
+            swaps.insert(signal.slot);
         }
         apply_buy(
             &mut books[index],

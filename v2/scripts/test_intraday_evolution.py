@@ -1,4 +1,4 @@
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from datetime import date, timedelta
 import gzip
 import hashlib
@@ -18,6 +18,31 @@ import intraday_evolution as evolution
 
 
 class RoundIdBoundsTests(unittest.TestCase):
+    def test_export_keeps_recovery_precision_and_accepts_old_quote_schema(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.row_factory = sqlite3.Row
+            db.executescript("""
+                CREATE TABLE round(round_id, started_at, finished_at, quote_count);
+                CREATE TABLE quote_snapshot(round_id, symbol, name, price_cents, prev_close_cents,
+                    open_cents, high_cents, low_cents, limit_up_cents, limit_down_cents, volume, amount);
+                CREATE TABLE ai_observation(round_id, model, raw_advice);
+                INSERT INTO round VALUES('2026-12-01-093000','start','2026-12-01T01:30:00+00:00',1);
+                INSERT INTO round VALUES('2026-12-01-093003','start','2026-12-01T09:29:59+08:00',1);
+                INSERT INTO quote_snapshot(round_id,symbol,price_cents,volume,amount)
+                    VALUES('2026-12-01-093000','600000.SH',1000,100,100250);
+            """)
+            old = io.StringIO()
+            with patch.object(evolution.feed, "load_history", return_value={}):
+                evolution.export(db, "2026-12-01", "2026-12-01", Path("unused"), old)
+                exported = json.loads(old.getvalue())
+                self.assertEqual(exported["round_id"], "2026-12-01-093000")
+                self.assertIsNone(exported["quotes"][0]["volume_recovery_bps"])
+                db.execute("ALTER TABLE quote_snapshot ADD COLUMN volume_recovery_bps INTEGER")
+                db.execute("UPDATE quote_snapshot SET volume_recovery_bps=61")
+                new = io.StringIO()
+                evolution.export(db, "2026-12-01", "2026-12-01", Path("unused"), new)
+                self.assertEqual(json.loads(new.getvalue())["quotes"][0]["volume_recovery_bps"], 61)
+
     def test_bounds_are_inclusive_by_day_and_handle_year_transition(self):
         self.assertEqual(evolution.round_id_bounds('2026-12-31'),
                          ('2026-12-31-', '2027-01-01-'))
@@ -474,6 +499,53 @@ class CloseReviewTests(unittest.TestCase):
                     [{'formed_on': '2026-11-19', 'evaluated_through': '2026-11-20', 'status': 'blocked'}],
                     model_on=True)
                 self.assertTrue((root/'rounds'/'2026-11-20.jsonl.gz').is_file())
+
+    def test_daily_syncs_the_arena_after_advancing_trials(self):
+        with TemporaryDirectory(dir=Path(__file__).resolve().parent) as directory:
+            root = Path(directory)
+            policy = {'kind': 'weak_entry_buffer', 'points': 5}
+            evolution.write_json(root/'trials'/'candidate.json', {
+                'candidate_id': 'c1', 'policy': policy, 'days': [
+                    {'day': f'2026-11-{day:02d}', 'return_bps': [0, 20],
+                     'max_drawdown_bps': [100, 100], 'fills': [0, 2]}
+                    for day in range(16, 21)]})
+            db = Mock()
+            db.execute.return_value.fetchall.return_value = [(0,)]
+            with patch.object(evolution, 'collect', return_value={'day': '2026-11-20'}), \
+                 patch.object(evolution, 'export'), \
+                 patch.object(evolution, 'advance_trials') as advance, \
+                 patch.object(evolution, 'review', return_value={'model_review_status': 'complete'}), \
+                 patch.object(evolution.shadow_arena, 'sync_arena_from_trials',
+                              wraps=evolution.shadow_arena.sync_arena_from_trials) as sync:
+                evolution.daily(db, root, '2026-11-20', root/'unused.json',
+                                model_on=True, replay_command=['replay'])
+            advance.assert_called_once()
+            sync.assert_called_once_with(root, '2026-11-20')
+            leaderboard = json.loads((root/'arena'/'leaderboard.json').read_text())
+            self.assertEqual(leaderboard['candidates'][0]['status'], 'canary')
+            self.assertEqual(leaderboard['candidates'][0]['allocation_bps'], 2000)
+
+    def test_arena_sync_failure_is_structured_and_never_breaks_review(self):
+        with TemporaryDirectory(dir=Path(__file__).resolve().parent) as directory:
+            root = Path(directory)
+            db = Mock()
+            db.execute.return_value.fetchall.return_value = [(0,)]
+            stderr = io.StringIO()
+            with patch.object(evolution, 'collect', return_value={'day': '2026-11-20'}), \
+                 patch.object(evolution, 'export'), \
+                 patch.object(evolution, 'advance_trials'), \
+                 patch.object(evolution.shadow_arena, 'sync_arena_from_trials',
+                              side_effect=ValueError('broken paired evidence')), \
+                 patch.object(evolution, 'review', return_value={'model_review_status': 'complete'}) as review, \
+                 redirect_stderr(stderr):
+                result = evolution.daily(db, root, '2026-11-20', root/'unused.json',
+                                         model_on=True, replay_command=['replay'])
+            review.assert_called_once()
+            self.assertEqual(result['model_review_status'], 'complete')
+            event = json.loads(stderr.getvalue())
+            self.assertEqual(event['event'], 'arena_sync_failed')
+            self.assertEqual(event['day'], '2026-11-20')
+            self.assertEqual(event['message'], 'broken paired evidence')
 
     def test_daily_releases_ledger_snapshot_before_replay_and_review(self):
         with TemporaryDirectory(dir=Path(__file__).resolve().parent) as directory:
@@ -1142,7 +1214,17 @@ class RunLockTests(unittest.TestCase):
 
 class TrialExecutionTests(unittest.TestCase):
     @staticmethod
-    def _archive(root, day, payload):
+    def _payload(day, *symbols):
+        return ''.join(json.dumps({
+            'round_id': f'{day}-0930{second:02d}',
+            'quote_time': f'{day}T09:30:{second:02d}+08:00',
+            'quotes': [{'symbol': symbol, 'price_cents': 1000, 'prev_close_cents': 1000}],
+        }) + '\n' for second, symbol in enumerate(symbols))
+
+    @classmethod
+    def _archive(cls, root, day, payload=None):
+        if payload is None:
+            payload = cls._payload(day, 'A')
         archive = root / f'{day}.jsonl.gz'
         with gzip.open(archive, 'wt', encoding='utf-8', newline='\n') as stream:
             stream.write(payload)
@@ -1169,9 +1251,7 @@ class TrialExecutionTests(unittest.TestCase):
     def test_a_successful_trial_streams_its_archive_and_parses_the_replay(self):
         with TemporaryDirectory(dir=Path(__file__).resolve().parent) as directory:
             root = Path(directory)
-            archive = root / '2026-11-19.jsonl.gz'
-            with gzip.open(archive, 'wt', encoding='utf-8') as stream:
-                stream.write('{"quote":"A"}\n')
+            archive = self._archive(root, '2026-11-19')
             candidate = {'candidate_id': 'c1', 'formed_on': '2026-11-19',
                          'policy': {'kind': 'weak_entry_pause'}}
             script = (
@@ -1192,6 +1272,54 @@ class TrialExecutionTests(unittest.TestCase):
             self.assertEqual(result['days'], [{'day': '2026-11-20', 'return_bps': [0, 1],
                                                'covered_buckets': 80}])
 
+    def test_replay_skips_restart_overlap_and_keeps_the_next_round(self):
+        with TemporaryDirectory(dir=Path(__file__).resolve().parent) as directory:
+            root = Path(directory)
+            quotes = [{'symbol': '600000.SH', 'price_cents': 1000, 'prev_close_cents': 1000}]
+            first = {'round_id': '2026-12-02-135402',
+                     'quote_time': '2026-12-02T05:54:02.990125+00:00', 'quotes': quotes}
+            overlap = {'round_id': '2026-12-02-135455',
+                       'quote_time': '2026-12-02T13:53:48+08:00', 'quotes': quotes}
+            following = {'quote_time': '2026-12-02T13:56:00+08:00',
+                         'round_id': '2026-12-02-135600', 'quotes': quotes}
+            archive = self._archive(root, '2026-12-02', ''.join(
+                json.dumps(row) + '\n' for row in (first, overlap, following)))
+
+            # A second archive can repeat either an ID or an instant. The
+            # duplicate with a later time must not advance the replay clock.
+            duplicate = {**first, 'quote_time': '2026-12-03T10:00:00+08:00'}
+            equal_time = {**following, 'round_id': '2026-12-02-135601',
+                          'quote_time': '2026-12-02T05:56:00+00:00'}
+            next_day = {'round_id': '2026-12-03-093000',
+                        'quote_time': '2026-12-03T09:30:00+08:00', 'quotes': quotes}
+            second = self._archive(root, '2026-12-03', ''.join(
+                json.dumps(row) + '\n' for row in (duplicate, equal_time, next_day)))
+
+            for label, archives, kept, cache_limit in (
+                ('gzip', [archive], [first, following], 0),
+                ('cache-build', [archive, second], [first, following, next_day], 1 << 20),
+                ('cache-hit', [archive, second], [first, following, next_day], 1 << 20),
+            ):
+                with self.subTest(label=label):
+                    script = (
+                        'import json, sys\n'
+                        'header = json.loads(sys.stdin.readline())\n'
+                        f'if list(map(json.loads, sys.stdin)) != {kept!r}:\n'
+                        '    sys.exit("unexpected replay rounds")\n'
+                        'json.dump({"formed_on": header["formed_on"],'
+                        ' "policy": header["policy"],'
+                        ' "fill_timing": "next_executable_snapshot",'
+                        ' "days": [{"day": "2026-12-02", "return_bps": [0, 1],'
+                        ' "covered_buckets": 80}]}, sys.stdout)\n'
+                    )
+                    with patch.object(evolution.gzip, 'open', wraps=evolution.gzip.open) as opener:
+                        result = evolution.run_trial(
+                            root, [sys.executable, '-c', script], self._candidate('2026-12-01'),
+                            archives, expected_bps=25, pilot_stdev_bps=100, timeout_secs=30,
+                            cache_limit_bytes=cache_limit)
+                    self.assertEqual(result['forward_days'], 1)
+                    self.assertEqual(opener.call_count, 0 if label == 'cache-hit' else len(archives))
+
     def test_a_replay_that_exceeds_the_trial_timeout_is_killed(self):
         with TemporaryDirectory(dir=Path(__file__).resolve().parent) as directory:
             root = Path(directory)
@@ -1211,8 +1339,7 @@ class TrialExecutionTests(unittest.TestCase):
     def test_two_trials_decompress_one_source_only_once(self):
         with TemporaryDirectory(dir=Path(__file__).resolve().parent) as directory:
             root = Path(directory)
-            archive = self._archive(
-                root, '2026-11-19', '{"quote":"A"}\n{"quote":"B"}\n')
+            archive = self._archive(root, '2026-11-19', self._payload('2026-11-19', 'A', 'B'))
             candidate = self._candidate()
             command = [sys.executable, '-c', self._replay_script()]
             source_sha256 = hashlib.sha256(archive.read_bytes()).hexdigest()
@@ -1251,7 +1378,7 @@ class TrialExecutionTests(unittest.TestCase):
     def test_a_cache_hit_reuses_the_process_verification_without_rehashing(self):
         with TemporaryDirectory(dir=Path(__file__).resolve().parent) as directory:
             root = Path(directory)
-            archive = self._archive(root, '2026-11-19', '{"quote":"A"}\n')
+            archive = self._archive(root, '2026-11-19')
             command = [sys.executable, '-c', self._replay_script()]
             candidate = self._candidate()
             evolution._VERIFIED_CACHE_ENTRIES.clear()
@@ -1279,10 +1406,8 @@ class TrialExecutionTests(unittest.TestCase):
     def test_stdin_bytes_match_decompressed_input_with_and_without_cache(self):
         with TemporaryDirectory(dir=Path(__file__).resolve().parent) as directory:
             base = Path(directory)
-            archive = self._archive(
-                base, '2026-11-19', '{"quote":"A"}\n{"quote":"B"}\n')
-            second_archive = self._archive(
-                base, '2026-11-20', '{"quote":"C"}\n')
+            archive = self._archive(base, '2026-11-19', self._payload('2026-11-19', 'A', 'B'))
+            second_archive = self._archive(base, '2026-11-20', self._payload('2026-11-20', 'C'))
             candidate = self._candidate()
             header = {'formed_on': candidate['formed_on'],
                       'policy': candidate['policy'],
@@ -1307,11 +1432,12 @@ class TrialExecutionTests(unittest.TestCase):
             second_cache_key = 'src-' + hashlib.sha256(second_archive.read_bytes()).hexdigest()
             copy_cached = evolution._copy_file_to_deadline
 
-            def fail_second_day(source, target, deadline, timeout_secs):
+            def fail_second_day(source, target, *args):
+                copied_time = copy_cached(source, target, *args)
                 if source.parent.name == second_cache_key:
                     target.write(b'incomplete cached day\n')
                     raise OSError('cache read failed after a partial copy')
-                copy_cached(source, target, deadline, timeout_secs)
+                return copied_time
 
             def capture(replay, **_kwargs):
                 captures.append(replay)
@@ -1350,7 +1476,7 @@ class TrialExecutionTests(unittest.TestCase):
     def test_a_corrupt_cached_day_is_rebuilt_from_the_source(self):
         with TemporaryDirectory(dir=Path(__file__).resolve().parent) as directory:
             root = Path(directory)
-            archive = self._archive(root, '2026-11-19', '{"quote":"A"}\n')
+            archive = self._archive(root, '2026-11-19')
             candidate = self._candidate()
             command = [sys.executable, '-c', self._replay_script()]
             source_sha256 = hashlib.sha256(archive.read_bytes()).hexdigest()
@@ -1379,7 +1505,7 @@ class TrialExecutionTests(unittest.TestCase):
     def test_a_failed_cache_rebuild_falls_back_to_gzip(self):
         with TemporaryDirectory(dir=Path(__file__).resolve().parent) as directory:
             root = Path(directory)
-            archive = self._archive(root, '2026-11-19', '{"quote":"A"}\n')
+            archive = self._archive(root, '2026-11-19')
             candidate = self._candidate()
             command = [sys.executable, '-c', self._replay_script()]
             source_sha256 = hashlib.sha256(archive.read_bytes()).hexdigest()
@@ -1414,7 +1540,7 @@ class TrialExecutionTests(unittest.TestCase):
     def test_a_day_larger_than_the_cache_budget_is_not_cached(self):
         with TemporaryDirectory(dir=Path(__file__).resolve().parent) as directory:
             root = Path(directory)
-            archive = self._archive(root, '2026-11-19', '{"quote":"A"}\n')
+            archive = self._archive(root, '2026-11-19')
             decompressed = gzip.decompress(archive.read_bytes())
             source_sha256 = hashlib.sha256(archive.read_bytes()).hexdigest()
             entry = root / evolution.REPLAY_INPUT_CACHE_DIR / f'src-{source_sha256}'
@@ -1442,7 +1568,7 @@ class TrialExecutionTests(unittest.TestCase):
     def test_insufficient_cache_disk_headroom_falls_back_without_files(self):
         with TemporaryDirectory(dir=Path(__file__).resolve().parent) as directory:
             root = Path(directory)
-            archive = self._archive(root, '2026-11-19', '{"quote":"A"}\n')
+            archive = self._archive(root, '2026-11-19')
             with patch.object(evolution, '_cache_has_headroom', return_value=False):
                 result = evolution.run_trial(
                     root, [sys.executable, '-c', self._replay_script()],
@@ -1455,7 +1581,7 @@ class TrialExecutionTests(unittest.TestCase):
     def test_replay_disk_budget_disables_cache_before_opening_stdin(self):
         with TemporaryDirectory(dir=Path(__file__).resolve().parent) as directory:
             root = Path(directory)
-            archive = self._archive(root, '2026-11-19', '{"quote":"A"}\n')
+            archive = self._archive(root, '2026-11-19')
             cache_limit = 1024 * 1024
             input_bytes = 4096
             free = (input_bytes + cache_limit + evolution.REPLAY_INPUT_CACHE_RESERVE_BYTES
@@ -1496,7 +1622,7 @@ class TrialExecutionTests(unittest.TestCase):
     def test_input_budget_counts_decompressed_gzip_bytes(self):
         with TemporaryDirectory(dir=Path(__file__).resolve().parent) as directory:
             root = Path(directory)
-            payload = '{"quote":"A"}\n{"quote":"B"}\n'
+            payload = self._payload('2026-11-19', 'A', 'B')
             archive = self._archive(root, '2026-11-19', payload)
 
             self.assertEqual(
@@ -1534,7 +1660,7 @@ class TrialExecutionTests(unittest.TestCase):
     def test_cache_housekeeping_failure_does_not_fail_the_trial(self):
         with TemporaryDirectory(dir=Path(__file__).resolve().parent) as directory:
             root = Path(directory)
-            archive = self._archive(root, '2026-11-19', '{"quote":"A"}\n')
+            archive = self._archive(root, '2026-11-19')
             with patch.object(evolution, '_prune_replay_input_cache',
                               side_effect=OSError('cache cleanup denied')):
                 result = evolution.run_trial(
@@ -1548,7 +1674,7 @@ class TrialExecutionTests(unittest.TestCase):
     def test_stale_replay_temporaries_are_removed_without_touching_strangers(self):
         with TemporaryDirectory(dir=Path(__file__).resolve().parent) as directory:
             root = Path(directory)
-            archive = self._archive(root, '2026-11-19', '{"quote":"A"}\n')
+            archive = self._archive(root, '2026-11-19')
             stale_stdin = root / f'{evolution._REPLAY_STDIN_PREFIX}dead.tmp'
             stale_output = root / f'{evolution._REPLAY_OUTPUT_PREFIX}dead.tmp'
             stranger = root / 'operator.tmp'
@@ -1568,8 +1694,8 @@ class TrialExecutionTests(unittest.TestCase):
     def test_lru_keeps_the_cache_bounded_and_preserves_unowned_files(self):
         with TemporaryDirectory(dir=Path(__file__).resolve().parent) as directory:
             root = Path(directory)
-            first = self._archive(root, '2026-11-18', '{"quote":"A"}\n')
-            second = self._archive(root, '2026-11-19', '{"quote":"B"}\n')
+            first = self._archive(root, '2026-11-18')
+            second = self._archive(root, '2026-11-19', self._payload('2026-11-19', 'B'))
             first_size = len(gzip.decompress(first.read_bytes()))
             self.assertEqual(first_size, len(gzip.decompress(second.read_bytes())))
             command = [sys.executable, '-c', self._replay_script()]
@@ -1608,9 +1734,9 @@ class TrialExecutionTests(unittest.TestCase):
     def test_a_cache_hit_refreshes_lru_order(self):
         with TemporaryDirectory(dir=Path(__file__).resolve().parent) as directory:
             root = Path(directory)
-            first = self._archive(root, '2026-11-17', '{"quote":"A"}\n')
-            second = self._archive(root, '2026-11-18', '{"quote":"B"}\n')
-            third = self._archive(root, '2026-11-19', '{"quote":"C"}\n')
+            first = self._archive(root, '2026-11-17')
+            second = self._archive(root, '2026-11-18', self._payload('2026-11-18', 'B'))
+            third = self._archive(root, '2026-11-19', self._payload('2026-11-19', 'C'))
             entry_size = len(gzip.decompress(first.read_bytes()))
             cache_limit = entry_size * 2
             command = [sys.executable, '-c', self._replay_script()]
@@ -1649,7 +1775,7 @@ class TrialExecutionTests(unittest.TestCase):
     def test_slow_preparation_honours_the_absolute_deadline(self):
         with TemporaryDirectory(dir=Path(__file__).resolve().parent) as directory:
             root = Path(directory)
-            archive = self._archive(root, '2026-11-19', '{"quote":"A"}\n')
+            archive = self._archive(root, '2026-11-19')
             real_open = evolution.gzip.open
 
             class SlowStream:
@@ -1663,9 +1789,9 @@ class TrialExecutionTests(unittest.TestCase):
                 def __exit__(self, *args):
                     return self.inner.__exit__(*args)
 
-                def read(self, size=-1):
+                def readline(self):
                     time.sleep(0.3)
-                    return self.inner.read(4 if size < 0 else min(size, 4))
+                    return self.inner.readline()
 
             started = time.monotonic()
             with patch.object(
@@ -1684,7 +1810,7 @@ class TrialExecutionTests(unittest.TestCase):
     def test_a_late_evaluation_cannot_publish_a_research_result(self):
         with TemporaryDirectory(dir=Path(__file__).resolve().parent) as directory:
             root = Path(directory)
-            archive = self._archive(root, '2026-11-19', '{"quote":"A"}\n')
+            archive = self._archive(root, '2026-11-19')
             replay_output = json.dumps({
                 'formed_on': '2026-11-19',
                 'policy': {'kind': 'weak_entry_pause'},

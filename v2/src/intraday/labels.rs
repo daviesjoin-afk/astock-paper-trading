@@ -101,6 +101,7 @@ pub fn trade_side_label(side: &str) -> String {
 pub fn trade_reason_label(reason: &str) -> String {
     match reason {
         "score_entry" => "评分达标买入",
+        "partial_take_profit" => "分批止盈（锁半仓利润）",
         "stop_or_take_profit" => "止损或止盈卖出",
         "trailing_stop" => "移动止损（回吐峰值收益超 60%）",
         "score_exit" => "评分转弱卖出",
@@ -128,19 +129,26 @@ pub fn decision_side_label(side: &str) -> String {
 pub fn blocked_label(blocked_reason: Option<&str>) -> String {
     match blocked_reason {
         None => "—",
+        Some("st_or_delisting") => "ST/退市风险拦截",
         Some("limit_up_sealed") => "已涨停，买不进",
         Some("limit_down_sealed") => "已跌停，卖不出",
         Some("t_plus_one") => "今日买入，明日才能卖",
         Some("cash_budget") => "现金不够",
         Some("ai_blocked") => "AI 建议暂缓开仓",
+        Some("ai_thesis_invalidated") => "AI逻辑已跌破失效价",
+        Some("sold_this_round") => "本轮已卖出，暂缓再次交易",
         Some("no_live_price") => "暂无实时价",
         Some("max_positions") => "持仓已满",
         Some("lot_too_expensive") => "一手买不起（股价过高）",
+        Some("order_below_min_notional") => "低于最小下单金额",
+        Some("aggressive_ai_sell_wait_confirm") => "激进槽AI卖出待二次确认",
         Some("fee_exceeds_notional") => "手续费超过金额",
         Some("morning_cooldown_guard") => "早盘开盘冷静期（09:30-09:41 防冲高诱多）",
         Some("bull_trap_divergence") => "主力诱多形态拦截（破均价线/冲高长上影回落）",
         Some("entry_chase_gain") => "追高拦截（当日已涨超 4%）",
         Some("entry_chase_limit") => "追高拦截（距涨停不足 5%）",
+        Some("main_force_distribution") => "主力拉高派发/诱多拦截",
+        Some("main_force_washout_hold") => "主力缩量洗盘护持（防恐慌割肉）",
         Some(other) => other,
     }
     .to_string()
@@ -235,8 +243,13 @@ mod tests {
             ("limit_down_sealed", "已跌停，卖不出"),
             ("t_plus_one", "今日买入，明日才能卖"),
             ("cash_budget", "现金不够"),
+            ("st_or_delisting", "ST/退市风险拦截"),
+            ("order_below_min_notional", "低于最小下单金额"),
+            ("aggressive_ai_sell_wait_confirm", "激进槽AI卖出待二次确认"),
             ("no_live_price", "暂无实时价"),
             ("max_positions", "持仓已满"),
+            ("main_force_distribution", "主力拉高派发/诱多拦截"),
+            ("main_force_washout_hold", "主力缩量洗盘护持（防恐慌割肉）"),
         ] {
             assert_eq!(blocked_label(Some(reason)), expected);
         }

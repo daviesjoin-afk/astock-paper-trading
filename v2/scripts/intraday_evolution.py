@@ -13,6 +13,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -26,6 +27,7 @@ from typing import Any
 
 import live_ai
 import live_quote_feed as feed
+import shadow_arena
 
 try:
     import fcntl as _fcntl
@@ -298,20 +300,44 @@ def review(evidence: dict, previous: list[dict], *, model_on: bool) -> dict:
     return {**output, 'model_review_status': 'complete', 'model': answer['model'], 'model_review': verdict}
 
 
+def _next_quote_time(round_id: str, quote_time: str, seen_round_ids: set[str],
+                     last_quote_time: datetime | None) -> datetime | None:
+    if round_id in seen_round_ids:
+        return None
+    seen_round_ids.add(round_id)
+    timestamp = datetime.fromisoformat(quote_time)
+    if timestamp.utcoffset() is None:
+        raise ValueError(f'quote_time needs a UTC offset for {round_id}')
+    if last_quote_time is not None and timestamp <= last_quote_time:
+        return None
+    return timestamp
+
+
 def export(db: sqlite3.Connection, start: str, end: str, history_path: Path, stream) -> None:
     cached_day = None
+    seen_round_ids: set[str] = set()
+    last_quote_time = None
     first_round, after_last_round = round_id_bounds(start, end)
+    quote_columns = {row[1] for row in db.execute("PRAGMA table_info(quote_snapshot)")}
+    recovery = ("volume_recovery_bps" if "volume_recovery_bps" in quote_columns
+                else "NULL AS volume_recovery_bps")
+    quote_sql = ("SELECT symbol,name,price_cents,prev_close_cents,open_cents,high_cents,low_cents,"
+                 "limit_up_cents,limit_down_cents,volume,amount AS amount_cents,"
+                 f"{recovery} FROM quote_snapshot WHERE round_id=? ORDER BY rowid")
     for row in db.execute("SELECT round_id,started_at,finished_at,quote_count FROM round "
                           "WHERE round_id>=? AND round_id<? ORDER BY rowid",
                           (first_round, after_last_round)):
+        timestamp = _next_quote_time(row['round_id'], row['finished_at'],
+                                     seen_round_ids, last_quote_time)
+        if timestamp is None:
+            continue
+        last_quote_time = timestamp
         day = row['round_id'][:10]
         if day != cached_day:
             history = feed.load_history(history_path, as_of_day=day)
             cached_day = day
         quotes = []
-        for item in db.execute("SELECT symbol,name,price_cents,prev_close_cents,open_cents,high_cents,low_cents,"
-                               "limit_up_cents,limit_down_cents,volume,amount AS amount_cents "
-                               "FROM quote_snapshot WHERE round_id=? ORDER BY rowid", (row['round_id'],)):
+        for item in db.execute(quote_sql, (row['round_id'],)):
             quotes.append({**dict(item), 'tradable': item['price_cents'] > 0,
                            'trailing_closes': history.get(item['symbol'], ())})
         if not quotes or len(quotes) != row['quote_count']:
@@ -627,44 +653,40 @@ def _file_sha256(path: Path, deadline: float, timeout_secs: float) -> str:
     return digest.hexdigest()
 
 
-def _copy_to_deadline(source, target, deadline: float, timeout_secs: float) -> None:
+# export() puts these fields first, ahead of megabytes of quotes. Don't decode
+# the whole quote array just to read the two keys. Other key orders still work.
+_ROUND_PREFIX = re.compile(
+    rb'^\s*\{\s*"round_id"\s*:\s*("(?:[^"\\]|\\.)*")'
+    rb'\s*,\s*"quote_time"\s*:\s*("(?:[^"\\]|\\.)*")\s*[,}]')
+
+
+def _copy_rounds_to_deadline(source, target, deadline: float, timeout_secs: float,
+                             seen_round_ids: set[str],
+                             last_quote_time: datetime | None) -> datetime | None:
     while True:
         _deadline_remaining(deadline, timeout_secs, 'preparation')
-        chunk = source.read(_REPLAY_INPUT_CHUNK_BYTES)
-        if not chunk:
-            break
+        line = source.readline()
         _deadline_remaining(deadline, timeout_secs, 'preparation')
-        target.write(chunk)
-        _deadline_remaining(deadline, timeout_secs, 'preparation')
+        if not line:
+            return last_quote_time
+        match = _ROUND_PREFIX.match(line)
+        if match:
+            round_id, quote_time = map(json.loads, match.groups())
+        else:
+            row = json.loads(line)
+            round_id, quote_time = row['round_id'], row['quote_time']
+        timestamp = _next_quote_time(round_id, quote_time, seen_round_ids, last_quote_time)
+        if timestamp is not None:
+            target.write(line)
+            last_quote_time = timestamp
 
 
-def _copy_file_to_deadline(source: Path, target, deadline: float,
-                           timeout_secs: float) -> None:
-    """Copy a cached day into the replay input without user-space buffering."""
-    if not hasattr(os, 'copy_file_range'):
-        with source.open('rb') as stream:
-            _copy_to_deadline(stream, target, deadline, timeout_secs)
-        return
-    # ``copy_file_range`` writes at the descriptor's current offset; flush the
-    # buffered header first so it cannot land after the copied payload.
-    target.flush()
+def _copy_file_to_deadline(source: Path, target, deadline: float, timeout_secs: float,
+                           seen_round_ids: set[str],
+                           last_quote_time: datetime | None) -> datetime | None:
     with source.open('rb') as stream:
-        start = target.tell()
-        try:
-            while True:
-                _deadline_remaining(deadline, timeout_secs, 'preparation')
-                copied = os.copy_file_range(
-                    stream.fileno(), target.fileno(), _REPLAY_INPUT_CHUNK_BYTES)
-                if not copied:
-                    break
-                _deadline_remaining(deadline, timeout_secs, 'preparation')
-        except OSError:
-            # Some filesystems do not implement copy_file_range, and a
-            # short-lived partial copy must not leave a truncated day behind.
-            target.seek(start)
-            target.truncate()
-            stream.seek(0)
-            _copy_to_deadline(stream, target, deadline, timeout_secs)
+        return _copy_rounds_to_deadline(stream, target, deadline, timeout_secs,
+                                        seen_round_ids, last_quote_time)
 
 
 def _read_to_deadline(source, deadline: float, timeout_secs: float) -> bytes:
@@ -1187,6 +1209,8 @@ def run_trial(root: Path, command: list[str], candidate: dict, archives: list[Pa
              'w+b', dir=root, prefix=_REPLAY_OUTPUT_PREFIX,
              suffix='.tmp') as output:
         stdin.write(header_bytes)
+        seen_round_ids: set[str] = set()
+        last_quote_time = None
         for archive in archives:
             cached = None
             if trial_cache_limit > 0:
@@ -1202,14 +1226,20 @@ def run_trial(root: Path, command: list[str], candidate: dict, archives: list[Pa
                     cached = None
             if cached is not None:
                 day_start = stdin.tell()
+                # Roll back both bytes and IDs if the optional cache read fails.
+                cached_seen = seen_round_ids.copy()
                 try:
-                    _copy_file_to_deadline(cached, stdin, deadline, timeout_secs)
-                    continue
+                    last_quote_time = _copy_file_to_deadline(
+                        cached, stdin, deadline, timeout_secs, cached_seen, last_quote_time)
                 except OSError:
                     stdin.seek(day_start)
                     stdin.truncate()
+                else:
+                    seen_round_ids = cached_seen
+                    continue
             with gzip.open(archive, 'rb') as stream:
-                _copy_to_deadline(stream, stdin, deadline, timeout_secs)
+                last_quote_time = _copy_rounds_to_deadline(
+                    stream, stdin, deadline, timeout_secs, seen_round_ids, last_quote_time)
         stdin.flush()
         _deadline_remaining(deadline, timeout_secs, 'preparation')
         stdin.seek(0)
@@ -1558,6 +1588,15 @@ def daily(db: sqlite3.Connection, root: Path, day: str, history: Path, *, model_
                                   'message': str(log_error) or type(log_error).__name__}),
                       file=sys.stderr)
             print(json.dumps({'event': 'evolution_advance_failed', 'day': day,
+                              'type': type(error).__name__,
+                              'message': str(error) or type(error).__name__}),
+                  file=sys.stderr)
+        try:
+            shadow_arena.sync_arena_from_trials(root, day)
+        except Exception as error:
+            # Governance is secondary: a corrupt trial must never block the
+            # daily review or erase the evidence required to repair it.
+            print(json.dumps({'event': 'arena_sync_failed', 'day': day,
                               'type': type(error).__name__,
                               'message': str(error) or type(error).__name__}),
                   file=sys.stderr)

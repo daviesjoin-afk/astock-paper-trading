@@ -5,8 +5,8 @@
  * 原值展示；没有服务端字段时显示「—」，不用 0、估价或前端推算补位。两槽
  * 收益是已有权益曲线点与账户初始分账的算术差，缺任一输入即显示「—」。
  * 定时器仅在 live 模块激活时存在，每 30 秒最多发一轮请求，刷新期间不重入。
- * 八个子视图共享核心读模型；AI / 进化 / 风控各有自己的懒加载，个股档案只
- * 由用户输入或股票链接触发，不进入自动刷新。
+ * 八个子视图共享核心读模型；主力分类和竞技场仅在各自页面加载与刷新，
+ * 不阻塞核心数据。个股档案只由用户输入或股票链接触发，不进入自动刷新。
  */
 
 import { pushHash, type Route } from "./router";
@@ -18,6 +18,7 @@ export function setLiveRouteApplier(applier: (route: Route) => void): void {
 }
 
 const REFRESH_MS = 30_000;
+const VIEW_READ_TIMEOUT_MS = 10_000;
 const EMPTY = "—";
 const LIVE_VIEWS = [
   "dashboard", "signals", "trades", "rounds",
@@ -256,6 +257,44 @@ type LiveSentiment = {
   recommended_max_exposure_bps: number;
 };
 
+type LiveMainForceHolding = {
+  slot: string;
+  symbol: string;
+  name: string | null;
+  quantity: number;
+  main_force_state: string | null;
+  vwap_distance_bps: number | null;
+  pulse_volume_ratio_bps: number | null;
+};
+
+type LiveMainForceSummary = {
+  round_id: string | null;
+  counts: Record<string, number>;
+  holdings: LiveMainForceHolding[];
+};
+
+type LiveArenaCandidate = {
+  candidate_id: string;
+  policy: { kind: string; points?: number; buffer?: number };
+  status: string;
+  status_since: string | null;
+  days: number;
+  cum_excess_bps: number;
+  win_rate: number;
+  max_dd_bps: number;
+  max_dd_worsening_bps: number;
+  trailing_3_excess_bps: number | null;
+  latest_day: string | null;
+  allocation_bps: number;
+};
+
+type LiveArenaLeaderboard = {
+  status: string;
+  day?: string;
+  candidates: LiveArenaCandidate[];
+  counts: Record<string, number>;
+};
+
 type LiveData = {
   account: LiveAccountView | null;
   rounds: LiveRound[] | null;
@@ -266,6 +305,8 @@ type LiveData = {
   trades: LiveTrade[] | null;
   curve: LiveEquityPoint[] | null;
   sentiment: LiveSentiment | null;
+  mainForce: LiveMainForceSummary | null;
+  arena: LiveArenaLeaderboard | null;
   /** null = not loaded yet; [] = loaded and empty. */
   ai: AiObservation[] | null;
   evolution: EvolutionPreview[] | null;
@@ -281,14 +322,16 @@ type SymbolState = {
   error: string | null;
 };
 
-/** Extra read models that load on first visit and join periodic refreshes. */
-const EXTRA_PATHS: Record<"ai" | "evolution" | "risk", string> = {
-  ai: "/v2/live/ai",
-  evolution: "/v2/live/evolution",
-  risk: "/v2/live/risk?rounds=40",
-};
-
-type LiveExtraKey = keyof typeof EXTRA_PATHS;
+/** Extra reads load on first visit. activeOnly reads refresh on their own view only. */
+const EXTRA_READS = {
+  ai: { path: "/v2/live/ai", view: "ai", activeOnly: false },
+  evolution: { path: "/v2/live/evolution", view: "evolution", activeOnly: false },
+  risk: { path: "/v2/live/risk?rounds=40", view: "risk", activeOnly: false },
+  mainForce: { path: "/v2/live/main-force", view: "dashboard", activeOnly: true },
+  arena: { path: "/v2/live/arena", view: "evolution", activeOnly: true },
+} as const;
+type LiveExtraKey = keyof typeof EXTRA_READS;
+const EXTRA_KEYS = Object.keys(EXTRA_READS) as LiveExtraKey[];
 
 type LoadState = {
   status: "loading" | "ready" | "error";
@@ -350,7 +393,7 @@ const extraLoading: Partial<Record<LiveExtraKey, number>> = {};
  * Kept apart from `extraLoading` (which doubles as the "正在读取…" marker) so
  * releasing the marker cannot also erase the fact that a newer read started.
  */
-const extraSequence: Record<LiveExtraKey, number> = { ai: 0, evolution: 0, risk: 0 };
+const extraSequence: Record<LiveExtraKey, number> = { ai: 0, evolution: 0, risk: 0, mainForce: 0, arena: 0 };
 const data: LiveData = {
   account: null,
   rounds: null,
@@ -359,6 +402,8 @@ const data: LiveData = {
   trades: null,
   curve: null,
   sentiment: null,
+  mainForce: null,
+  arena: null,
   ai: null,
   evolution: null,
   risk: null,
@@ -386,7 +431,7 @@ const escapeHtml = (value: unknown): string =>
   });
 
 const text = (value: string | null | undefined): string => {
-  if (value === null || value === undefined || value.trim() === "") return EMPTY;
+  if (typeof value !== "string" || value.trim() === "") return EMPTY;
   return escapeHtml(value);
 };
 
@@ -421,6 +466,29 @@ const count = (value: number | null | undefined): string =>
   value === null || value === undefined || !Number.isFinite(value)
     ? EMPTY
     : value.toLocaleString("zh-CN");
+
+const ratioFormat = new Intl.NumberFormat("zh-CN", { style: "percent", maximumFractionDigits: 2 });
+
+const ratioPercent = (value: number | null | undefined): string => {
+  const ratio = finite(value);
+  return ratio === null ? EMPTY : ratioFormat.format(ratio);
+};
+
+const bpsAsRatio = (value: number | null | undefined): number | null => {
+  const points = finite(value);
+  return points === null ? null : points / 10_000;
+};
+
+const bps = (value: number | null | undefined, signed = false): string => {
+  const points = finite(value);
+  return points === null ? EMPTY : `${signed && points > 0 ? "+" : ""}${count(points)} bps`;
+};
+
+/** Counts are authoritative only when the API supplies a nonnegative integer. */
+const readCount = (counts: unknown, key: string): number | null => {
+  const value = numericField(isRecord(counts) ? counts : null, key);
+  return value !== null && Number.isSafeInteger(value) && value >= 0 ? value : null;
+};
 
 const slotLabel = (slot: string): string => {
   if (slot === "steady") return "稳健";
@@ -609,10 +677,10 @@ const errorDetail = (error: unknown): string => {
   return error instanceof Error ? error.message : String(error);
 };
 
-async function liveApi<T>(path: string): Promise<T> {
+async function liveApi<T>(path: string, signal?: AbortSignal): Promise<T> {
   let response: Response;
   try {
-    response = await fetch(path, { cache: "no-store", headers: { Accept: "application/json" } });
+    response = await fetch(path, { cache: "no-store", headers: { Accept: "application/json" }, signal });
   } catch (error) {
     throw new LiveApiError(null, error instanceof Error ? error.message : String(error));
   }
@@ -630,9 +698,11 @@ const numericField = (record: Record<string, unknown> | null, key: string): numb
 };
 
 /** A 404 is a real "no live account yet" answer, not a broken endpoint. */
-const optional = async <T>(key: keyof LiveData | "symbol", path: string): Promise<T | null> => {
+const optional = async <T>(
+  key: keyof LiveData | "symbol", path: string, signal?: AbortSignal,
+): Promise<T | null> => {
   try {
-    const value: unknown = await liveApi<unknown>(path);
+    const value: unknown = await liveApi<unknown>(path, signal);
     delete errors[key];
     return value as T;
   } catch (error) {
@@ -698,11 +768,15 @@ function todayInShanghai(): string {
 /** Extra read models keep the same `optional()`/`errors`/`draw()` flow as the
  *  core live data, but load only after their own view has been visited. */
 async function loadLiveExtra(key: LiveExtraKey, force = false): Promise<void> {
+  const { path, view, activeOnly } = EXTRA_READS[key];
+  if (!active || (activeOnly && (activeView !== view || extraLoading[key]))) return;
   if (!force && (data[key] !== null || extraLoading[key])) return;
   const generation = ++extraSequence[key];
   extraLoading[key] = generation;
-  if (activeView === key) draw();
-  const value: unknown = await optional<unknown>(key, EXTRA_PATHS[key]);
+  if (!activeOnly && activeView === view) draw();
+  const value: unknown = await optional<unknown>(
+    key, path, activeOnly ? AbortSignal.timeout(VIEW_READ_TIMEOUT_MS) : undefined,
+  );
   // Release the loading marker on *every* path, including the ones that return
   // early. Leaving it set after the reader navigated away made the panel say
   // "正在读取…" forever once they came back.
@@ -710,8 +784,15 @@ async function loadLiveExtra(key: LiveExtraKey, force = false): Promise<void> {
   if (!active || generation !== extraSequence[key]) return;
   if (key === "ai") data.ai = isArray<AiObservation>(value) ? value : [];
   else if (key === "evolution") data.evolution = isArray<EvolutionPreview>(value) ? value : [];
-  else data.risk = isRecord(value) ? value as unknown as RiskSummary : null;
-  draw();
+  else if (key === "risk") data.risk = isRecord(value) ? value as unknown as RiskSummary : null;
+  else if (key === "mainForce") {
+    data.mainForce = isRecord(value) ? value as unknown as LiveMainForceSummary : null;
+    if (data.mainForce === null) errors.mainForce ??= "响应格式不完整";
+  } else {
+    data.arena = isRecord(value) ? value as unknown as LiveArenaLeaderboard : null;
+    if (!isArray(data.arena?.candidates)) errors.arena ??= "响应格式不完整";
+  }
+  if (!activeOnly || activeView === view) draw();
 }
 
 async function loadSymbolArchive(symbol: string): Promise<void> {
@@ -769,6 +850,10 @@ function roundsNewestFirst(rounds: LiveRound[]): LiveRound[] {
     b.started_at.localeCompare(a.started_at) || b.round_id.localeCompare(a.round_id));
 }
 
+// 主力和竞技场独立降级，不把各自的错误算成核心数据刷新失败。
+const hasCoreErrors = (): boolean => Object.keys(errors)
+  .some((key) => key !== "symbol" && key !== "mainForce" && key !== "arena");
+
 /** One refresh = one bounded batch; no overlapping requests, no polling storm. */
 async function refreshLive(): Promise<void> {
   if (!active) return;
@@ -782,12 +867,17 @@ async function refreshLive(): Promise<void> {
   state = { ...state, status: "loading", message: "正在读取盘中数据…" };
   draw();
   try {
-    const [account, rounds, trades, curve] = await Promise.all([
+    const core = Promise.all([
       optional<LiveAccountView>("account", "/v2/live/account"),
       optional<LiveRound[]>("rounds", "/v2/live/rounds"),
       optional<LiveTrade[]>("trades", "/v2/live/trades"),
       optional<LiveEquityPoint[]>("curve", "/v2/live/equity-curve"),
     ]);
+    for (const key of EXTRA_KEYS) {
+      const extra = EXTRA_READS[key];
+      if (extra.activeOnly && extra.view === activeView) void loadLiveExtra(key, true);
+    }
+    const [account, rounds, trades, curve] = await core;
     const desired = filters.roundId && isArray<LiveRound>(rounds) && rounds.some((round) => round.round_id === filters.roundId)
       ? filters.roundId
       : currentRoundId(isArray<LiveRound>(rounds) ? rounds : null);
@@ -801,8 +891,7 @@ async function refreshLive(): Promise<void> {
     // 已访问过的扩展视图跟随 30 秒/手动刷新；未访问过的保持 null 不请求。
     // 核心读模型先落盘，扩展视图的独立响应再由各自 generation 收敛。
     void Promise.all(
-      (Object.keys(EXTRA_PATHS) as LiveExtraKey[])
-        .filter((key) => data[key] !== null)
+      EXTRA_KEYS.filter((key) => !EXTRA_READS[key].activeOnly && data[key] !== null)
         .map((key) => loadLiveExtra(key, true)),
     );
     data.account = isRecord(account) ? account : null;
@@ -835,10 +924,9 @@ async function refreshLive(): Promise<void> {
     filters.roundId = desired;
     data.decisions = desired && payload !== null ? payload.decisions : [];
     data.decisionsTotal = desired && payload !== null ? payload.total : null;
-    const coreErrors = Object.keys(errors).filter((key) => key !== "symbol");
     state = {
       status: "ready",
-      message: coreErrors.length > 0 ? "部分接口读取失败" : "已更新",
+      message: hasCoreErrors() ? "部分接口读取失败" : "已更新",
       fetchedAt: new Date(),
     };
     loaded = true;
@@ -885,29 +973,30 @@ const flag = (label: string, stateName: "ok" | "error" | "applied" | "plain"): s
 
 const empty = (message: string): string => `<p class="empty">${message}</p>`;
 
-const section = (title: string, description: string, body: string, aside = ""): string =>
-  `<section class="panel">
-    <div class="panel-head"><div><h2>${title}</h2><p class="muted">${description}</p></div>${aside}</div>
+const section = (
+  title: string, description: string, body: string, aside = "", meta?: { id: string; eyebrow: string },
+): string =>
+  `<section class="panel${meta ? " live-insight" : ""}"${meta ? ` aria-labelledby="${meta.id}"` : ""}>
+    <div class="panel-head"><div>
+      ${meta ? `<p class="eyebrow">${meta.eyebrow}</p>` : ""}
+      <h2${meta ? ` id="${meta.id}"` : ""}>${title}</h2><p class="muted">${description}</p>
+    </div>${aside}</div>
     ${body}
   </section>`;
 
 function statusPanel(): string {
   const fetched = state.fetchedAt ? `本次读取 ${timeLabel(state.fetchedAt.toISOString())}` : EMPTY;
   const statusMessage = escapeHtml(state.message) || EMPTY;
-  const notes = Object.entries(errors)
-    .filter(([key]) => key !== "symbol")
-    .map(([key, detail]) => `${escapeHtml(key)}: ${escapeHtml(detail)}`)
-    .join("；");
   const statusState = state.status === "loading" || state.status === "error" ? state.status : "ready";
   return `<section class="panel live-status" data-state="${statusState}" aria-live="polite">
-    <div class="toolbar" style="border-bottom:0">
+    <div class="toolbar">
       <span class="live-dot" aria-hidden="true"></span>
       <span>${statusMessage}</span>
       <span class="live-dim">${fetched}</span>
       <button type="button" class="btn btn-quiet" id="live-refresh" data-testid="live-refresh"${loading ? " disabled" : ""}>刷新</button>
       <span class="live-dim">每 30 秒自动更新</span>
     </div>
-    ${notes ? `<p class="muted live-note" style="padding:0 20px 12px">有部分数据读取失败，页面显示可能不完整。</p>` : ""}
+    ${hasCoreErrors() ? `<p class="muted live-status-note">有部分数据读取失败，页面显示可能不完整。</p>` : ""}
   </section>`;
 }
 
@@ -982,6 +1071,82 @@ function latestRound(): LiveRound | null {
   return latestOf(data.rounds);
 }
 
+const MAIN_FORCE_STATES = [
+  ["markup", "主升锁仓"],
+  ["accumulation", "吸筹承接"],
+  ["washout", "缩量洗盘"],
+  ["distribution", "拉高派发"],
+  ["neutral", "中性观察"],
+] as const;
+
+const stateTile = (tone: string, label: string, value: string, detail = ""): string =>
+  `<li class="state-tile" data-tone="${tone}">
+    <span class="state-label">${label}</span>
+    <span class="state-values"><strong>${value}</strong>${detail ? `<span>${detail}</span>` : ""}</span>
+  </li>`;
+
+const stateBadge = (tone: string, label: string, title?: string | null): string =>
+  `<span class="state-badge" data-tone="${tone}"${title ? ` title="${escapeHtml(title)}"` : ""}>${label}</span>`;
+
+function renderMainForce(): string {
+  const summary = data.mainForce;
+  const roundId = text(summary?.round_id);
+  const totals = MAIN_FORCE_STATES.map(([key]) => readCount(summary?.counts, key));
+  // A partial count map cannot supply either the total or any percentages.
+  const total = totals.reduce<number | null>(
+    (sum, value) => sum === null || value === null ? null : sum + value, 0,
+  );
+  const hasShares = total !== null && total > 0;
+  const bar = `<div class="force-bar" aria-hidden="true">${hasShares
+    ? MAIN_FORCE_STATES.map(([tone], i) =>
+      `<span data-tone="${tone}" data-force-count="${totals[i]}"></span>`).join("")
+    : ""
+  }</div>`;
+  const pills = MAIN_FORCE_STATES.map(([key, label], i) => {
+    const value = totals[i];
+    return stateTile(key, label, count(value), hasShares && value !== null ? ratioPercent(value / total) : EMPTY);
+  }).join("");
+  const note = errors.mainForce
+    ? "暂时读不到主力分类，稍后会自动重试。"
+    : summary === null ? "正在读取主力分类…"
+      : roundId === EMPTY ? "还没有主力分类轮次。"
+        : total === null ? "本轮分类计数不完整，暂不显示占比。"
+          : total === 0 ? "本轮没有可分类的标的。" : "";
+
+  return section(
+    "主力行为全景", "按最近一轮分类统计，每只股票只计一次。",
+    `<div class="force-content">
+      ${bar}<ul class="state-grid" aria-label="各主力状态的标的数量和占比">${pills}</ul>
+      ${note ? `<p class="muted">${note}</p>` : ""}
+    </div>`,
+    `<div class="panel-meta">
+      <span class="snapshot-tag"><span>轮次</span> <code>${roundId}</code></span>
+      <span class="snapshot-tag">已分类 <strong>${count(total)}</strong>${total === null ? "" : " 只"}</span>
+    </div>`,
+    { id: "live-main-force-title", eyebrow: "盘中结构 · 分类分布" },
+  );
+}
+
+const holdingKey = (slot: string, symbol: string): string => `${slot}/${symbol}`;
+
+function holdingsBySlotAndSymbol(): Map<string, LiveMainForceHolding> {
+  const result = new Map<string, LiveMainForceHolding>();
+  const holdings = data.mainForce?.holdings;
+  if (isArray<LiveMainForceHolding>(holdings)) {
+    for (const item of holdings) {
+      if (typeof item?.slot === "string" && typeof item.symbol === "string") {
+        result.set(holdingKey(item.slot, item.symbol), item);
+      }
+    }
+  }
+  return result;
+}
+
+function mainForceBadge(state: string | null | undefined): string {
+  const item = MAIN_FORCE_STATES.find(([key]) => key === state);
+  return item ? stateBadge(item[0], item[0] === "neutral" ? "中性" : item[1]) : text(state);
+}
+
 function renderDashboard(): string {
   const account = data.account;
   const round = latestRound();
@@ -990,7 +1155,7 @@ function renderDashboard(): string {
   const pnlTitle = pnlDay && pnlDay !== todayInShanghai()
     ? `交易日盈亏 · ${escapeHtml(pnlDay.slice(5))}`
     : "今日盈亏";
-  const figures = `<section class="hero" aria-labelledby="live-overview-title">
+  const figures = `<section class="hero live-overview" aria-labelledby="live-overview-title">
     <div>
       <p class="eyebrow">模拟资金 · 不涉及真实交易</p>
       <h2 id="live-overview-title">我的模拟账户</h2>
@@ -998,16 +1163,16 @@ function renderDashboard(): string {
     </div>
     <dl class="hero-figures live-hero-figures">
       <div><dt>本金</dt><dd>${money(account?.initial_cash_cents)}</dd></div>
-      <div><dt>总资产</dt><dd>${money(account?.equity_cents)}</dd></div>
-      <div><dt>${pnlTitle}</dt><dd data-testid="live-daily-pnl" class="${pnlClass(account?.daily_pnl_cents)}">${signedMoney(account?.daily_pnl_cents)}</dd></div>
-      <div><dt>累计收益</dt><dd class="${pnlClass(account?.profit_cents)}">${signedMoney(account?.profit_cents)}</dd></div>
-      <div><dt>收益率</dt><dd class="${pnlClass(account?.return_bps)}">${percent(account?.return_bps)}</dd></div>
+      <div class="hero-kpi-primary"><dt>总资产</dt><dd>${money(account?.equity_cents)}</dd></div>
+      <div class="hero-kpi-delta"><dt>${pnlTitle}</dt><dd data-testid="live-daily-pnl" class="${pnlClass(account?.daily_pnl_cents)}">${signedMoney(account?.daily_pnl_cents)}</dd></div>
+      <div class="hero-kpi-delta"><dt>累计收益</dt><dd class="${pnlClass(account?.profit_cents)}">${signedMoney(account?.profit_cents)}</dd></div>
+      <div class="hero-kpi-delta"><dt>收益率</dt><dd class="${pnlClass(account?.return_bps)}">${percent(account?.return_bps)}</dd></div>
       <div><dt>可用现金</dt><dd>${money(account?.cash_cents)}</dd></div>
     </dl>
   </section>`;
 
   const slot = (id: Slot): LiveSlotView | undefined =>
-    account?.slots.find((item) => item.slot === id);
+    account?.slots?.find((item) => item.slot === id);
   const slotCard = (id: Slot, title: string): string => {
     const view = slot(id);
     const desc = id === "steady"
@@ -1039,7 +1204,7 @@ function renderDashboard(): string {
   const summary = section(
     "刚才那一轮",
     "系统最近一次自动决策的情况。每 3 分钟跑一轮，一天大约 80 轮。",
-    `<dl class="metric-grid wide" style="padding:16px 20px;margin:0">
+    `<dl class="metric-grid wide panel-metrics">
       <div><dt>时间</dt><dd>${timeLabel(round?.started_at)}</dd></div>
       <div><dt>看了多少只股票</dt><dd>${round ? count(round.quote_count) : EMPTY}</dd></div>
       <div><dt>做了几笔买卖</dt><dd>${round ? count(round.trade_count) : EMPTY}</dd></div>
@@ -1051,15 +1216,21 @@ function renderDashboard(): string {
   );
 
   // 持仓列表：普通人最想看「我买了什么、现在赚了还是亏了」。
-  const positions = account?.positions ?? [];
-  const holdingsBody = positions.length === 0
+  const positions = isArray<LivePosition>(account?.positions) ? account.positions : null;
+  const microstructure = holdingsBySlotAndSymbol();
+  const holdingsBody = !positions?.length
     ? empty("现在没有持股，全部是现金。")
-    : `<div class="table-scroll"><table class="live-table">
-        <thead><tr><th>股票</th><th>策略</th><th class="num-col">持有股数</th><th class="num-col">成本价</th><th class="num-col">现在价</th><th class="num-col">市值</th><th class="num-col">浮动盈亏</th><th>今天能卖</th></tr></thead>
+    : `<div class="table-scroll table-tall live-data-scroll" tabindex="0" role="region" aria-label="持仓明细，可横向滚动"><table class="live-table live-data-table holdings-table">
+        <thead><tr><th>股票</th><th>策略</th><th class="num-col">持有股数</th><th class="num-col">成本价</th><th class="num-col">现在价</th><th class="num-col">市值</th><th class="num-col">浮动盈亏</th><th>今天能卖</th>
+        <th>主力状态</th><th class="num-col" title="现价相对成交量加权平均价的偏离">VWAP 偏离</th>
+        <th class="num-col" title="近 3 分钟成交量相对参考量的倍数">3m 脉冲量比</th></tr></thead>
         <tbody>${positions.map((item) => {
           const value = finite(item.market_value_cents);
           const cost = finite(item.avg_cost_cents);
           const quantity = finite(item.quantity);
+          const sellable = finite(item.sellable_quantity);
+          const factors = microstructure.get(holdingKey(item.slot, item.symbol));
+          const pulse = finite(factors?.pulse_volume_ratio_bps);
           const costBasis = cost !== null && quantity !== null ? cost * quantity : null;
           const pnl = value !== null && costBasis !== null ? value - costBasis : null;
           const pnlPct = pnl !== null && costBasis !== null && costBasis > 0
@@ -1073,35 +1244,38 @@ function renderDashboard(): string {
             <td class="num-col">${money(item.last_price_cents)}</td>
             <td class="num-col">${money(item.market_value_cents)}</td>
             <td class="num-col ${pnlClass(pnl)}">${signedMoney(pnl)}${pnlPct !== null ? ` <span class="live-dim">(${pnlPct > 0 ? "+" : ""}${(pnlPct / 100).toFixed(2)}%)</span>` : ""}</td>
-            <td>${item.sellable_quantity > 0 ? "可以" : `<span class="live-dim">明天</span>`}</td>
+            <td>${sellable === null ? EMPTY : sellable > 0 ? "可以" : `<span class="live-dim">明天</span>`}</td>
+            <td>${mainForceBadge(factors?.main_force_state)}</td>
+            <td class="num-col ${pnlClass(factors?.vwap_distance_bps)}">${percent(factors?.vwap_distance_bps)}</td>
+            <td class="num-col">${pulse === null ? EMPTY : `${(pulse / 10_000).toFixed(2)}x`}</td>
           </tr>`;
         }).join("")}</tbody></table></div>`;
 
   const lastEquity = curve.length > 0 ? money(curve[curve.length - 1].equity_cents) : EMPTY;
   const holdings = section(
     "我买了哪些股票",
-    "成本价是买入时的价格，现在价是最近一次行情。浮动盈亏按现在价算，卖了才算真赚或真亏。",
+    "浮动盈亏按最近行情计算。主力状态和量价指标来自上方轮次；VWAP 是按成交量加权的平均价。",
     holdingsBody,
-    `<span class="count">${positions.length} 只</span>`,
+    `<span class="count">${positions === null ? EMPTY : `${count(positions.length)} 只`}</span>`,
   );
   const s = data.sentiment;
   const sentimentSection = s && s.total_quotes > 0
     ? section(
       "市场情绪与赚钱效应温度计",
       escapeHtml(s.posture || "基于本轮全市场涨跌广度、涨跌停比与冲高回落（炸板）率实时合成。"),
-      `<dl class="metric-grid wide" style="padding:16px 20px;margin:0">
+      `<dl class="metric-grid wide panel-metrics">
         <div><dt>情绪温度</dt><dd class="${s.score >= 58 ? "pos" : s.score <= 40 ? "neg" : ""}">${count(s.score)} / 100 · ${escapeHtml(s.label)}</dd></div>
-        <div><dt>涨跌广度</dt><dd>${count(s.up_count)} 涨 / ${count(s.down_count)} 跌（${(s.up_ratio_bps / 100).toFixed(1)}%）</dd></div>
+        <div><dt>涨跌广度</dt><dd>${count(s.up_count)} 涨 / ${count(s.down_count)} 跌（${ratioPercent(bpsAsRatio(s.up_ratio_bps))}）</dd></div>
         <div><dt>大涨 / 大跌 (≥5%)</dt><dd><span class="pos">${count(s.strong_count)}</span> / <span class="neg">${count(s.weak_count)}</span></dd></div>
         <div><dt>涨停 / 跌停</dt><dd><span class="pos">${count(s.limit_up_count)}</span> / <span class="neg">${count(s.limit_down_count)}</span></dd></div>
-        <div><dt>冲高回落占比</dt><dd class="${s.surge_fade_rate_bps >= 3500 ? "neg" : ""}">${(s.surge_fade_rate_bps / 100).toFixed(1)}%（${count(s.surge_fade_count)} 只）</dd></div>
-        <div><dt>建议槽位仓位上限</dt><dd>${(s.recommended_max_exposure_bps / 100).toFixed(0)}%</dd></div>
+        <div><dt>冲高回落占比</dt><dd class="${s.surge_fade_rate_bps >= 3500 ? "neg" : ""}">${ratioPercent(bpsAsRatio(s.surge_fade_rate_bps))}（${count(s.surge_fade_count)} 只）</dd></div>
+        <div><dt>建议槽位仓位上限</dt><dd>${ratioPercent(bpsAsRatio(s.recommended_max_exposure_bps))}</dd></div>
       </dl>`,
       `<span class="count">全市场 ${count(s.total_quotes)} 只</span>`,
     )
     : "";
 
-  return `${statusPanel()}${figures}${sentimentSection}${slotCards}${holdings}${summary}${section(
+  return `${statusPanel()}${figures}${sentimentSection}${slotCards}${renderMainForce()}${holdings}${summary}${section(
     "账户总值变化", "每跑完一轮记一个点，你能看到钱是怎么变的。", renderEquityCurve(curve),
     `<span class="count">共 ${curve.length} 点 · 最新 ${lastEquity}</span>`,
   )}`;
@@ -1283,6 +1457,87 @@ function renderAi(): string {
   return `${statusPanel()}${section("AI 观测", "查看模型建议、内核采纳和裁剪记录。对照使用同轮行情与持仓，比较有无 AI 的信号方向。", body, `<span class="count">${rows ? `共 ${rows.length} 条` : EMPTY}</span>`)}`;
 }
 
+const ARENA_STAGES = [
+  ["live", "实盘", "Live"],
+  ["canary", "灰度", "Canary (20%)"],
+  ["shadow", "影子", "Shadow"],
+  ["rolled_back", "已熔断", "Rolled Back"],
+  ["retired", "已退役", "Retired"],
+] as const;
+
+function arenaPolicyLabel(policy: LiveArenaCandidate["policy"] | null | undefined): string {
+  const kind = text(policy?.kind);
+  if (policy?.kind === "weak_entry_buffer") return `${kind} (${count(policy.points)})`;
+  if (policy?.kind === "steady_hold_buffer") return `${kind} (${count(policy.buffer)})`;
+  return kind;
+}
+
+function arenaCandidateId(value: string | null | undefined): string {
+  if (typeof value !== "string" || !value.trim()) return EMPTY;
+  const short = value.length > 16 ? `${value.slice(0, 9)}…${value.slice(-5)}` : value;
+  return `<code title="${escapeHtml(value)}">${escapeHtml(short)}</code>`;
+}
+
+function arenaAllocation(value: number | null | undefined, tone: string): string {
+  const allocation = finite(value);
+  if (allocation === null) return EMPTY;
+  return `<div class="arena-allocation" data-tone="${tone}">
+    <span>${ratioPercent(bpsAsRatio(allocation))}</span>
+    ${allocation >= 0 && allocation <= 10_000
+      ? `<meter aria-hidden="true" min="0" max="10000" value="${allocation}"></meter>`
+      : ""}
+  </div>`;
+}
+
+function renderArena(): string {
+  const arena = data.arena;
+  const rows = isArray<LiveArenaCandidate>(arena?.candidates) ? arena.candidates : null;
+  const stages = ARENA_STAGES.map(([key, label, english]) =>
+    stateTile(key, `${label} <span class="stage-code">${english}</span>`, count(readCount(arena?.counts, key))),
+  ).join("");
+  const content = rows?.length
+    ? `<div class="table-scroll table-tall live-data-scroll" tabindex="0" role="region" aria-label="竞技场排行榜，可横向滚动">
+      <table class="live-table live-data-table arena-table">
+        <thead><tr><th scope="col">候选 ID</th><th scope="col">策略参数</th><th scope="col">状态</th>
+          <th scope="col" class="num-col">目标分配</th><th scope="col" class="num-col">天数</th>
+          <th scope="col" class="num-col">累计超额</th><th scope="col" class="num-col">胜率</th>
+          <th scope="col" class="num-col">最大回撤</th><th scope="col" class="num-col">回撤恶化</th>
+          <th scope="col">最近交易日</th></tr></thead>
+        <tbody>${rows.map((row) => {
+          const stage = ARENA_STAGES.find(([key]) => key === row?.status);
+          const since = text(row?.status_since);
+          return `<tr>
+            <td>${arenaCandidateId(row?.candidate_id)}</td>
+            <td><code>${arenaPolicyLabel(row?.policy)}</code></td>
+            <td>${stage ? stateBadge(stage[0], stage[1], since === EMPTY ? null : `状态自 ${row.status_since}`) : text(row?.status)}</td>
+            <td class="num-col">${arenaAllocation(row?.allocation_bps, stage?.[0] ?? "neutral")}</td>
+            <td class="num-col">${count(row?.days)}</td>
+            <td class="num-col ${pnlClass(row?.cum_excess_bps)}">${bps(row?.cum_excess_bps, true)}</td>
+            <td class="num-col">${ratioPercent(row?.win_rate)}</td>
+            <td class="num-col">${bps(row?.max_dd_bps)}</td>
+            <td class="num-col">${bps(row?.max_dd_worsening_bps, true)}</td>
+            <td class="data-date">${text(row?.latest_day)}</td>
+          </tr>`;
+        }).join("")}</tbody>
+      </table>
+    </div>`
+    : `<div class="arena-empty">
+      <strong>${rows ? "暂无竞技场候选" : errors.arena ? "竞技场暂不可用 · —" : "正在读取竞技场…"}</strong>
+      <p class="muted">${rows
+        ? "候选策略有评估记录后，将在这里显示各阶段的表现与目标分配。"
+        : errors.arena ? "稍后会自动重试。下方历史提案不受影响。" : "可先查看下方历史提案。"
+      }</p>
+    </div>`;
+
+  return section(
+    "自主进化 · 影子策略竞技场",
+    "仅展示模拟盘策略。超额是相对基线的收益差；100 个基点（bps）等于 1 个百分点。",
+    `<ul class="state-grid arena-stages" aria-label="竞技场各阶段候选数">${stages}</ul>${content}`,
+    `<span class="snapshot-tag">榜单日 <code>${text(arena?.day)}</code></span>`,
+    { id: "live-arena-title", eyebrow: "候选策略 · 阶段追踪" },
+  );
+}
+
 function renderEvolution(): string {
   const rows = data.evolution;
   const body = rows === null || extraLoading.evolution
@@ -1311,7 +1566,7 @@ function renderEvolution(): string {
               <td class="live-note">${evolutionReasonLabel(item.reason)}</td>
             </tr>`;
           }).join("")}</tbody></table></div>`;
-  return `${statusPanel()}${section("进化提案", "收盘后根据已落盘权益生成的调整建议。提案只供人工评审，不会自动生效。", body, `<span class="count">${rows ? `共 ${rows.length} 条` : EMPTY}</span>`)}`;
+  return `${statusPanel()}${renderArena()}${section("进化提案", "收盘后根据已落盘权益生成的调整建议。提案只供人工评审，不会自动生效。", body, `<span class="count">${rows ? `共 ${rows.length} 条` : EMPTY}</span>`)}`;
 }
 
 function renderRisk(): string {
@@ -1350,7 +1605,7 @@ function renderSymbol(): string {
   else if (symbolState.error) result = empty(`个股档案读取失败：${escapeHtml(symbolState.error)}`);
   else if (!archive || (archive.events ?? []).length === 0) result = empty(`${text(symbolState.loadedSymbol)} 还没有盘中档案。`);
   else {
-    const metrics = `<dl class="metric-grid wide" style="padding:16px 20px;margin:0">
+    const metrics = `<dl class="metric-grid wide panel-metrics">
       <div><dt>成交笔数</dt><dd>${count(archive.trade_count)}</dd></div>
       <div><dt>买入股数</dt><dd>${count(archive.buy_quantity)}</dd></div>
       <div><dt>卖出股数</dt><dd>${count(archive.sell_quantity)}</dd></div>
@@ -1498,7 +1753,22 @@ function bindEvents(): void {
 
 function draw(): void {
   if (!active) return;
+  const prevTable = root.querySelector<HTMLElement>(".live-data-scroll");
+  const tableLabel = prevTable?.getAttribute("aria-label");
+  const tableLeft = prevTable?.scrollLeft ?? 0;
+  const tableTop = prevTable?.scrollTop ?? 0;
+  const tableFocused = prevTable !== null && prevTable === document.activeElement;
   root.innerHTML = body();
+  // A property assignment through CSSOM works under style-src 'self';
+  // unlike an inline style string, this feeds only validated numbers to flex.
+  for (const segment of root.querySelectorAll<HTMLElement>("[data-force-count]")) {
+    segment.style.flexGrow = segment.dataset.forceCount!;
+  }
+  const nextTable = root.querySelector<HTMLElement>(".live-data-scroll");
+  if (nextTable && nextTable.getAttribute("aria-label") === tableLabel) {
+    nextTable.scrollTo({ left: tableLeft, top: tableTop });
+    if (tableFocused) nextTable.focus({ preventScroll: true });
+  }
   bindEvents();
 }
 
@@ -1545,9 +1815,9 @@ export function renderLive(route: Route): void {
   // 只在首次进入（或上次失败）时补拉；视图切换复用本轮缓存，
   // 后续按 30 秒定时器或手动刷新更新，避免频繁打后端。
   if (!loaded) void refreshLive();
-  if (next === "ai") void loadLiveExtra("ai");
-  else if (next === "evolution") void loadLiveExtra("evolution");
-  else if (next === "risk") void loadLiveExtra("risk");
+  for (const key of EXTRA_KEYS) {
+    if (EXTRA_READS[key].view === next) void loadLiveExtra(key);
+  }
 }
 
 /** 盘中模块的「复制复盘」只读本模块已加载的实时读模型，绝不碰日线账本。 */
