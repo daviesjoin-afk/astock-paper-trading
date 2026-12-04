@@ -10,18 +10,18 @@ use std::{
     path::Path,
 };
 
-use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    CreateAccountRequest, MAX_REASON_CHARS, MAX_ROUND_ID_CHARS, MAX_SYMBOL_CHARS,
+    BPS, CreateAccountRequest, MAX_REASON_CHARS, MAX_ROUND_ID_CHARS, MAX_SYMBOL_CHARS,
     MAX_TIME_CHARS, Position, Quote, ResearchEntryPolicy, RunRoundRequest, Slot, SlotBook, apply_buy, apply_sell,
     decision::{AiApplication, DecisionSignal, FillBaseline, SignalBaseline, evaluate_quote,
               proposal_json, proposal_within_bounds},
     fee_cents, labels, split_initial_cash, validate_advice_shape,
-    decision::{is_st_or_delisting_name, score_candidates_for_research},
+    decision::{buy_halt_reason, is_st_or_delisting_name, score_candidates_for_research, vwap_inputs},
 };
 
 /// 2,000 yuan keeps the 5-yuan minimum buy commission at or below 0.25%.
@@ -37,9 +37,10 @@ pub fn probe_entry_budget_cents(
     if full_market_round
         && is_new_seat
         && !matches!(main_force_state, Some("accumulation" | "markup"))
-        && available >= MIN_BUY_NOTIONAL_CENTS * 2
     {
-        available / 2
+        // A marginal increase in available cash must not shrink the probe.
+        let probe_floor = MIN_BUY_NOTIONAL_CENTS * 2;
+        available.min(probe_floor.max(available / 2))
     } else {
         available
     }
@@ -364,6 +365,7 @@ pub struct SymbolArchive {
     pub symbol: String,
     pub name: Option<String>,
     pub trade_count: usize,
+    pub total_pnl_cents: Option<i64>,
     pub buy_quantity: i64,
     pub sell_quantity: i64,
     pub realized_fee_cents: i64,
@@ -678,9 +680,12 @@ impl IntradayStore {
             CREATE INDEX IF NOT EXISTS decision_by_round ON decision(round_id);
             CREATE INDEX IF NOT EXISTS trade_by_round ON trade(round_id);
             CREATE INDEX IF NOT EXISTS quote_by_round ON quote_snapshot(round_id);
-            -- Account reads resolve the latest mark per held symbol; without
-            -- this the window query scans every snapshot row ever written.
             CREATE INDEX IF NOT EXISTS quote_by_symbol ON quote_snapshot(symbol, round_id);
+            -- Account marks need only a held symbol's positive prices and their
+            -- timestamps. Cover them so cold reads never fetch full quote pages.
+            CREATE INDEX IF NOT EXISTS quote_mark_lookup
+                ON quote_snapshot(symbol, round_id, fetched_at, price_cents)
+                WHERE price_cents > 0;
             -- The per-symbol archive reads the newest decisions for one symbol.
             -- Without this, that query scans the whole decision table (83万行/天
             -- at 5219 symbols x ~80 rounds) and took 125ms on the first day.
@@ -705,6 +710,13 @@ impl IntradayStore {
             self.conn
                 .execute_batch("ALTER TABLE quote_snapshot ADD COLUMN name TEXT;")?;
         }
+        // The implicit rowid after symbol finds the last usable name without
+        // reading a symbol's history of blank or placeholder names.
+        self.conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS quote_name_lookup ON quote_snapshot(symbol) \
+             WHERE name IS NOT NULL AND TRIM(name) <> '' AND TRIM(name) <> '-' \
+             AND TRIM(name) <> 'None';",
+        )?;
         if !quote_columns.iter().any(|column| column == "volume_recovery_bps") {
             self.conn.execute_batch(
                 "ALTER TABLE quote_snapshot ADD COLUMN volume_recovery_bps INTEGER;",
@@ -718,14 +730,7 @@ impl IntradayStore {
         // snapshot would silently invent a peak from a *later* price than the
         // entry -- backwards-looking but wrong -- so existing holdings start
         // flat and pick up their real peak from the first live round.
-        let has_position_peak: bool = {
-            let mut statement = self.conn.prepare("PRAGMA table_info(position)")?;
-            let columns = statement
-                .query_map([], |row| row.get::<_, String>(1))?
-                .collect::<Result<Vec<_>, _>>()?;
-            columns.iter().any(|column| column == "peak_price_cents")
-        };
-        if !has_position_peak {
+        if !has_position_peak(&self.conn)? {
             self.conn.execute_batch(
                 "ALTER TABLE position ADD COLUMN peak_price_cents INTEGER;",
             )?;
@@ -1049,26 +1054,16 @@ impl IntradayStore {
         let books = read_books(&snapshot)?;
         // Only the held symbols need a mark. Ranking the whole snapshot archive
         // makes this read grow with every round ever run.
-        let held: Vec<String> = books
+        let held: BTreeSet<String> = books
             .iter()
             .flat_map(|book| book.positions.iter().map(|position| position.symbol.clone()))
             .collect();
         let LatestQuotes { prices, names } = latest_quotes(&snapshot, &held)?;
-        // A position's name is the most recent real name for its symbol. The
-        // name map already excludes blanks and placeholders; absent stays NULL.
-        let position_names: BTreeMap<String, Option<String>> = books
-            .iter()
-            .flat_map(|book| book.positions.iter().map(|position| position.symbol.clone()))
-            .map(|symbol| {
-                let name = names.get(&symbol).cloned().unwrap_or(None);
-                (symbol, name)
-            })
-            .collect();
         let mut view = account_view_from(
             &account,
             &books,
             &prices,
-            &position_names,
+            &names,
             as_of_round_id,
         );
         set_daily_pnl(&snapshot, &mut view)?;
@@ -1199,8 +1194,9 @@ impl IntradayStore {
     pub fn symbol_archive(&self, symbol: &str, decision_limit: usize) -> IntradayResult<SymbolArchive> {
         let symbol = require_bounded(symbol, "symbol", super::MAX_SYMBOL_CHARS)?;
         let decision_limit = decision_limit.clamp(1, 400);
-        let name: Option<String> = self
-            .conn
+        // Read trades, positions and quotes at the same point in the ledger.
+        let snapshot = self.conn.unchecked_transaction()?;
+        let name: Option<String> = snapshot
             .query_row(
                 "SELECT name FROM quote_snapshot WHERE symbol=? AND name IS NOT NULL \
                  AND TRIM(name) <> '' AND TRIM(name) <> '-' AND TRIM(name) <> 'None' \
@@ -1212,7 +1208,58 @@ impl IntradayStore {
             .flatten()
             .and_then(|name| sanitized_name(Some(name.as_str())));
 
-        let mut statement = self.conn.prepare(
+        // Total P&L includes fills outside the 200-row display slice.
+        let mut buy_notional_cents = 0i64;
+        let mut sell_notional_cents = 0i64;
+        let mut total_fee_cents = 0i64;
+        let mut total_trades = 0usize;
+        {
+            let mut statement = snapshot.prepare(
+                "SELECT side, quantity, price_cents, fee_cents FROM trade WHERE symbol=?",
+            )?;
+            let mut rows = statement.query(params![symbol])?;
+            while let Some(row) = rows.next()? {
+                let side: String = row.get(0)?;
+                let quantity: i64 = row.get(1)?;
+                let price_cents: i64 = row.get(2)?;
+                let fee_cents: i64 = row.get(3)?;
+                match side.as_str() {
+                    "buy" => buy_notional_cents += quantity * price_cents,
+                    "sell" => sell_notional_cents += quantity * price_cents,
+                    _ => {}
+                }
+                total_fee_cents += fee_cents;
+                total_trades += 1;
+            }
+        }
+        let (holding_quantity, holding_cost_cents): (i64, i64) = snapshot.query_row(
+            "SELECT COALESCE(SUM(quantity), 0), COALESCE(SUM(quantity * avg_cost_cents), 0) \
+             FROM position WHERE symbol=? AND quantity > 0",
+            params![symbol],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let holding_mv_cents = if holding_quantity > 0 {
+            snapshot
+                .query_row(
+                    "SELECT price_cents FROM quote_snapshot WHERE symbol=? AND price_cents > 0 \
+                     ORDER BY rowid DESC LIMIT 1",
+                    params![symbol],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+                .map_or(holding_cost_cents, |price_cents| {
+                    holding_quantity * price_cents
+                })
+        } else {
+            0
+        };
+        let total_pnl_cents = if total_trades == 0 && holding_quantity == 0 {
+            None
+        } else {
+            Some(sell_notional_cents - buy_notional_cents - total_fee_cents + holding_mv_cents)
+        };
+
+        let mut statement = snapshot.prepare(
             "SELECT round_id, slot, side, quantity, price_cents, fee_cents, reason, created_at \
              FROM trade WHERE symbol=? ORDER BY id DESC LIMIT 200",
         )?;
@@ -1231,7 +1278,7 @@ impl IntradayStore {
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
-        let mut statement = self.conn.prepare(
+        let mut statement = snapshot.prepare(
             "SELECT d.round_id, d.slot, d.side, d.score, d.blocked_reason, d.note \
              FROM decision d WHERE d.symbol=? ORDER BY d.rowid DESC LIMIT ?",
         )?;
@@ -1251,7 +1298,7 @@ impl IntradayStore {
         // started_at per round for display; rounds absent from the round table
         // (in-flight replay) keep an empty string rather than a guess.
         let started = |round_id: &str| -> String {
-            self.conn
+            snapshot
                 .query_row(
                     "SELECT started_at FROM round WHERE round_id=?",
                     params![round_id],
@@ -1308,6 +1355,7 @@ impl IntradayStore {
             symbol: symbol.to_string(),
             name,
             trade_count: trades.len(),
+            total_pnl_cents,
             buy_quantity,
             sell_quantity,
             realized_fee_cents,
@@ -1610,16 +1658,19 @@ impl IntradayStore {
             .into_iter()
             .map(|state| (state.to_owned(), 0))
             .collect::<BTreeMap<_, u64>>();
-        // Prefer steady when both slots have a decision; still count symbols
-        // present in only one slot. Inert {} rows have no state and are neutral.
+        // Prefer a measured state over an inert {} row, then prefer steady
+        // if both slots have a state. Count each symbol once.
         let mut statement = snapshot.prepare(
-            "WITH ranked AS (
-                SELECT factors_json,
-                       ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY slot = 'steady' DESC, slot) AS rank
+            "WITH states AS (
+                SELECT symbol, slot, NULLIF(TRIM(json_extract(factors_json, '$.main_force_state')), '') AS state
                 FROM decision WHERE round_id = ?1
+             ), ranked AS (
+                SELECT state, ROW_NUMBER() OVER (
+                    PARTITION BY symbol ORDER BY state IS NOT NULL DESC, slot = 'steady' DESC, slot
+                ) AS rank
+                FROM states
              )
-             SELECT json_extract(factors_json, '$.main_force_state') AS state, COUNT(*)
-             FROM ranked WHERE rank = 1 GROUP BY state",
+             SELECT state, COUNT(*) FROM ranked WHERE rank = 1 GROUP BY state",
         )?;
         for row in statement.query_map([&round_id], |row| {
             Ok((row.get::<_, Option<String>>(0)?, row.get::<_, u64>(1)?))
@@ -1938,10 +1989,15 @@ pub(crate) fn downsample_equity(points: Vec<EquityPoint>, cap: usize) -> Vec<Equ
     out
 }
 
-/// Delete audit archive rows older than the retention window.
+// Keep retention and account valuation in agreement on what "latest" means.
+const LATEST_MARK_ORDER: &str = "julianday(COALESCE(r.started_at, q.fetched_at)) DESC, \
+    COALESCE(r.started_at, q.fetched_at) DESC, q.round_id DESC, q.rowid DESC";
+
+/// Delete audit archive rows older than the retention window, except the
+/// latest valid mark for each currently held symbol.
 ///
-/// Both deletions are bounded by a day cut-off derived from the trading-day
-/// table, so they run at most once per day and can never touch today's rows.
+/// The deletions use a day cut-off derived from the trading-day table and
+/// run at most once per trading day.
 /// The ledger tables are deliberately untouched: deleting a `round` would
 /// break `equity_point`'s history and the per-symbol archive.
 fn prune_audit_archives(
@@ -1959,11 +2015,25 @@ fn prune_audit_archives(
         // Fewer than AUDIT_RETENTION_DAYS trading days exist; nothing to prune.
         return Ok(());
     };
-    // Rounds are identified by the day prefix of their own started_at, which is
-    // the caller-supplied quote time — the same fact the rollover uses.
+    // Leave the existing archive cutoff based on the stored round day.
+    // The newest positive quote may be older than the cutoff after a long
+    // suspension. A rowid join skips held symbols with no valid quote rather
+    // than putting NULL in the NOT IN list.
     transaction.execute(
-        "DELETE FROM quote_snapshot WHERE round_id IN ( \
-             SELECT round_id FROM round WHERE substr(started_at,1,10) < ? )",
+        &format!(
+            "DELETE FROM quote_snapshot
+             WHERE round_id IN (SELECT round_id FROM round WHERE substr(started_at,1,10) < ?)
+               AND rowid NOT IN (
+                 SELECT mark.rowid
+                 FROM (SELECT DISTINCT symbol FROM position WHERE quantity > 0) AS held
+                 JOIN quote_snapshot AS mark ON mark.rowid = (
+                     SELECT q.rowid FROM quote_snapshot q
+                     LEFT JOIN round r ON r.round_id = q.round_id
+                     WHERE q.symbol = held.symbol AND q.price_cents > 0
+                     ORDER BY {LATEST_MARK_ORDER} LIMIT 1
+                 )
+               )"
+        ),
         params![cutoff],
     )?;
     transaction.execute(
@@ -2154,19 +2224,26 @@ fn run_round_tx(
     for quote in &request.quotes {
         quote_by_symbol.insert(quote.symbol.as_str(), quote);
     }
-    let missing_marks: Vec<_> = books.iter()
+    let missing_marks: BTreeSet<_> = books.iter()
         .flat_map(|book| book.positions.iter())
         .filter(|position| !quote_by_symbol.get(position.symbol.as_str())
             .is_some_and(|quote| quote.has_live_price()))
         .map(|position| position.symbol.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
         .collect();
-    let mut marks = latest_prices_for(transaction, Some(&missing_marks))?;
+    let mut marks = latest_prices_for(transaction, &missing_marks)?;
     marks.extend(quote_by_symbol.iter()
         .filter(|(_, quote)| quote.has_live_price())
         .map(|(symbol, quote)| (symbol.to_string(), quote.price_cents)));
     let regime = audit_regime(&request.quotes);
+    // Use current execution quotes even when a forward replay scores prior quotes.
+    // Keep the same pre-trade halt for AI and baseline, including after exits.
+    let buy_halt = buy_halt_reason(&quote_by_symbol, books);
+    let prior_quote_by_symbol = match &mode.input {
+        SignalInput::Prior(Some(prior)) => Some(
+            prior.quotes.iter().map(|quote| (quote.symbol.as_str(), quote)).collect(),
+        ),
+        _ => None,
+    };
     let signal_regime = if policy == ResearchEntryPolicy::Baseline {
         None
     } else {
@@ -2180,9 +2257,19 @@ fn run_round_tx(
     let pause_new_entries = signal_regime.as_deref() == Some("risk_off")
         && policy == ResearchEntryPolicy::WeakEntryPause;
     let score = |advice: &AiApplication| {
-        signal_quotes.map(|quotes| score_candidates_for_research(
-            &request.round_id, quotes, books, advice, new_entry_delta, pause_new_entries,
-        )).unwrap_or_default()
+        signal_quotes
+            .map(|_| {
+                score_candidates_for_research(
+                    &request.round_id,
+                    prior_quote_by_symbol.as_ref().unwrap_or(&quote_by_symbol),
+                    books,
+                    advice,
+                    new_entry_delta,
+                    pause_new_entries,
+                    buy_halt,
+                )
+            })
+            .unwrap_or_default()
     };
     let signals = score(ai);
     // Compare signals on the same inputs, before sizing and execution.
@@ -2474,8 +2561,8 @@ fn store_decision(
 /// churn it.
 fn swap_margin_bps(slot: Slot) -> i64 {
     match slot {
-        Slot::Steady => 20,
-        Slot::Aggressive => 16,
+        Slot::Steady => 25,
+        Slot::Aggressive => 24,
     }
 }
 
@@ -2484,20 +2571,19 @@ fn swap_margin_bps(slot: Slot) -> i64 {
 /// Only a holding that can actually be sold today is eligible: T+1 makes the
 /// shares bought this session untouchable, so a name bought an hour ago is not
 /// a candidate no matter how weak it looks. Among the sellable ones, the
-/// weakest eligible holding loses. In steady stability mode a holding with
-/// a non-negative rule score still qualifies to stay: being outranked does
-/// not by itself weaken it. The optional cache is per round, not persistent.
+/// weakest eligible holding loses unless it is profitable with a non-negative
+/// rule score. Steady stability mode also keeps non-profitable holdings with
+/// a non-negative rule score. Rule scores are cached per slot for this round.
 ///
 /// Returns the symbol rather than a `&Position` on purpose: the caller goes on
 /// to mutate the same book, and a borrowed position would keep it immutably
 /// borrowed.
 fn swap_out_candidate(
+    context: &RoundContext<'_>,
     book: &SlotBook,
     challenger: &DecisionSignal,
-    advice: &AiApplication,
-    quote_by_symbol: &BTreeMap<&str, &Quote>,
-    marks: &BTreeMap<String, i64>,
-    steady_hold_scores: &mut Option<BTreeMap<String, i64>>,
+    rule_scores: &mut BTreeMap<String, i64>,
+    steady_hold_buffer: bool,
     already_swapped: bool,
 ) -> Result<String, &'static str> {
     if already_swapped {
@@ -2505,6 +2591,7 @@ fn swap_out_candidate(
     }
     let margin = swap_margin_bps(challenger.slot);
     let mut inside_buffer = false;
+    let mut winner_protected = false;
     let mut weakest: Option<(String, i64)> = None;
     for position in &book.positions {
         if position.quantity <= 0 {
@@ -2516,30 +2603,30 @@ fn swap_out_candidate(
         }
         // A holding that is not priced this round cannot be scored or sold, so
         // it is not a candidate either.
-        let Some(quote) = quote_by_symbol.get(position.symbol.as_str()).copied() else {
+        let Some(quote) = context.quote_by_symbol.get(position.symbol.as_str()).copied() else {
             continue;
         };
-        if !quote.can_sell() || marks.get(position.symbol.as_str()).is_none() {
+        if !quote.can_sell() || !context.marks.contains_key(position.symbol.as_str()) {
             continue;
         }
-        // The challenger's score already carries the AI's bias, tilt and its
-        // per-symbol delta. Scoring the incumbent without them added up to 40
-        // points to one side of the comparison, so with the 20-point steady
-        // margin a challenger scoring 40 points worse could displace a holding.
-        let held = evaluate_quote(Some(quote), challenger.slot, Some(advice), &position.symbol);
+        // Compare scores with the same AI adjustments on both sides. Use the
+        // unadjusted rule score only for the incumbent's protection.
+        let held = evaluate_quote(Some(quote), challenger.slot, Some(context.ai), &position.symbol);
         if challenger.score - held.score <= margin {
             continue;
         }
-        if challenger.slot == Slot::Steady
-            && let Some(scores) = steady_hold_scores.as_mut()
+        let profitable = quote.price_cents > position.avg_cost_cents;
+        if (profitable || steady_hold_buffer)
+            && *rule_scores.entry(position.symbol.clone()).or_insert_with(|| {
+                evaluate_quote(Some(quote), challenger.slot, None, &position.symbol).score
+            }) >= 0
         {
-            let rule_score = *scores.entry(position.symbol.clone()).or_insert_with(|| {
-                evaluate_quote(Some(quote), Slot::Steady, None, &position.symbol).score
-            });
-            if rule_score >= 0 {
+            if profitable {
+                winner_protected = true;
+            } else {
                 inside_buffer = true;
-                continue;
             }
+            continue;
         }
         if weakest.as_ref().is_none_or(|(_, score)| held.score < *score) {
             weakest = Some((position.symbol.clone(), held.score));
@@ -2547,6 +2634,8 @@ fn swap_out_candidate(
     }
     weakest.map(|(symbol, _)| symbol).ok_or(if inside_buffer {
         "steady_rotation_hold_buffer"
+    } else if winner_protected {
+        "rotation_winner_protected"
     } else {
         "max_positions"
     })
@@ -2667,7 +2756,8 @@ fn execute_signals(
                 continue;
             }
         }
-        let notional = quantity * quote.price_cents;
+        let fill_price_cents = simulated_fill_price_cents("sell", quote);
+        let notional = quantity * fill_price_cents;
         let fee = fee_cents("sell", notional)?;
         if fee > notional {
             record_skip(transaction, signal, "fee_exceeds_notional", &mut notes)?;
@@ -2677,7 +2767,7 @@ fn execute_signals(
             &mut books[index],
             &signal.symbol,
             quantity,
-            quote.price_cents,
+            fill_price_cents,
             fee,
             created_at,
         )?;
@@ -2700,7 +2790,7 @@ fn execute_signals(
                 signal.symbol,
                 "sell",
                 quantity,
-                quote.price_cents,
+                fill_price_cents,
                 fee,
                 reason,
                 ai_applied as i64,
@@ -2750,17 +2840,18 @@ fn execute_signals(
             if half_qty < 100 {
                 continue;
             }
-            let notional = half_qty * quote.price_cents;
+            let fill_price_cents = simulated_fill_price_cents("sell", quote);
+            let notional = half_qty * fill_price_cents;
             let fee = fee_cents("sell", notional)?;
             if fee > notional {
                 continue;
             }
-            apply_sell(book, &position.symbol, half_qty, quote.price_cents, fee, created_at)?;
+            apply_sell(book, &position.symbol, half_qty, fill_price_cents, fee, created_at)?;
             transaction.execute(
                 "INSERT INTO trade(round_id, slot, symbol, side, quantity, price_cents, fee_cents, \
                  reason, ai_applied, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
                 params![request.round_id, book.slot.as_str(), position.symbol, "sell", half_qty,
-                    quote.price_cents, fee, "partial_take_profit", 0, created_at],
+                    fill_price_cents, fee, "partial_take_profit", 0, created_at],
             )?;
             sold_this_round.insert((book.slot, position.symbol));
         }
@@ -2768,6 +2859,10 @@ fn execute_signals(
 
     // Buys are ordered by score, then symbol/slot for deterministic ties.
     let full_market_round = request.quotes.len() >= 100;
+    let in_open_session = full_market_round
+        && shanghai_round_time(request)
+            .is_some_and(|time| time.hour() == 9 && (30..45).contains(&time.minute()));
+    let mut new_entries_this_round = [0; Slot::ALL.len()];
     let sentiment_max_exposure_bps = if full_market_round {
         super::compute_market_sentiment(&request.quotes, None, None).recommended_max_exposure_bps
     } else {
@@ -2805,7 +2900,8 @@ fn execute_signals(
     // round trip costs. One swap per slot per round keeps turnover bounded and
     // the cap intact.
     let mut swaps: BTreeSet<Slot> = BTreeSet::new();
-    let mut steady_hold_scores = confirmation.is_some().then(BTreeMap::new);
+    let steady_hold_buffer = confirmation.is_some();
+    let mut rotation_rule_scores = Slot::ALL.map(|_| BTreeMap::new());
     for signal in buys {
         let Some(quote) = quote_by_symbol.get(signal.symbol.as_str()).copied() else {
             continue;
@@ -2832,6 +2928,14 @@ fn execute_signals(
                 continue;
             }
         }
+        let is_new_entry = books[index]
+            .positions
+            .iter()
+            .all(|position| position.symbol != signal.symbol);
+        if full_market_round && is_new_entry && new_entries_this_round[index] >= 1 {
+            record_skip(transaction, signal, "entry_pacing_limit", &mut notes)?;
+            continue;
+        }
         let deep_target_bps = if ai.is_deep() {
             ai.active_suggestions()
                 .iter()
@@ -2849,19 +2953,13 @@ fn execute_signals(
         // how much of one name to hold; it does not say how many names the slot
         // may hold.
         let mut rotation = None;
-        if books[index]
-            .positions
-            .iter()
-            .all(|item| item.symbol != signal.symbol)
-            && books[index].positions.len() >= signal.slot.max_positions()
-        {
+        if is_new_entry && books[index].positions.len() >= signal.slot.max_positions() {
             match swap_out_candidate(
+                context,
                 &books[index],
                 signal,
-                ai,
-                quote_by_symbol,
-                marks,
-                &mut steady_hold_scores,
+                &mut rotation_rule_scores[index],
+                signal.slot == Slot::Steady && steady_hold_buffer,
                 swaps.contains(&signal.slot),
             ) {
                 Ok(victim_symbol) => {
@@ -2891,7 +2989,8 @@ fn execute_signals(
                         record_skip(transaction, signal, "max_positions", &mut notes)?;
                         continue;
                     }
-                    let notional = quantity * victim_quote.price_cents;
+                    let sell_price_cents = simulated_fill_price_cents("sell", victim_quote);
+                    let notional = quantity * sell_price_cents;
                     let fee = fee_cents("sell", notional)?;
                     if fee > notional {
                         record_skip(transaction, signal, "max_positions", &mut notes)?;
@@ -2915,17 +3014,26 @@ fn execute_signals(
                         &mut rotated_book,
                         &victim_symbol,
                         quantity,
-                        victim_quote.price_cents,
+                        sell_price_cents,
                         fee,
                         created_at,
                     )?;
-                    rotation = Some((rotated_book, victim_quote, quantity, fee));
+                    rotation = Some((rotated_book, victim_symbol, quantity, sell_price_cents, fee));
                 }
                 Err(reason) => {
                     record_skip(transaction, signal, reason, &mut notes)?;
                     continue;
                 }
             }
+        }
+        // The reserve blocks growth, not an existing one-for-one replacement.
+        if in_open_session
+            && is_new_entry
+            && rotation.is_none()
+            && books[index].positions.len() >= signal.slot.max_positions().saturating_sub(2)
+        {
+            record_skip(transaction, signal, "open_session_reserve", &mut notes)?;
+            continue;
         }
         let buy_book = rotation
             .as_ref()
@@ -2992,20 +3100,17 @@ fn execute_signals(
         let ai_sizing = ai.ai_ok() && suggestion_weight != 0;
         let available = probe_entry_budget_cents(
             available,
-            buy_book.positions.iter().all(|position| position.symbol != signal.symbol),
+            is_new_entry,
             signal.factors.main_force_state.as_deref(),
             full_market_round,
         );
-        let quantity = plan_buy_quantity(
-            available,
-            quote.price_cents,
-            suggestion_weight,
-        )?;
+        let fill_price_cents = simulated_fill_price_cents("buy", quote);
+        let quantity = plan_buy_quantity(available, fill_price_cents, suggestion_weight)?;
         if quantity <= 0 {
             record_skip(transaction, signal, "lot_too_expensive", &mut notes)?;
             continue;
         }
-        let notional = quantity * quote.price_cents;
+        let notional = quantity * fill_price_cents;
         if notional < MIN_BUY_NOTIONAL_CENTS {
             record_skip(transaction, signal, "order_below_min_notional", &mut notes)?;
             continue;
@@ -3014,7 +3119,9 @@ fn execute_signals(
         if notional + fee > buy_book.cash_cents {
             continue;
         }
-        if let Some((rotated_book, victim_quote, sell_quantity, sell_fee)) = rotation {
+        if let Some((rotated_book, victim_symbol, sell_quantity, sell_price_cents, sell_fee)) =
+            rotation
+        {
             books[index] = rotated_book;
             transaction.execute(
                 "INSERT INTO trade(round_id, slot, symbol, side, quantity, price_cents, \
@@ -3022,10 +3129,10 @@ fn execute_signals(
                 params![
                     request.round_id,
                     signal.slot.as_str(),
-                    victim_quote.symbol,
+                    victim_symbol,
                     "sell",
                     sell_quantity,
-                    victim_quote.price_cents,
+                    sell_price_cents,
                     sell_fee,
                     "rotation",
                     0,
@@ -3038,7 +3145,7 @@ fn execute_signals(
             &mut books[index],
             &signal.symbol,
             quantity,
-            quote.price_cents,
+            fill_price_cents,
             fee,
             created_at,
         )?;
@@ -3052,16 +3159,60 @@ fn execute_signals(
                 signal.symbol,
                 "buy",
                 quantity,
-                quote.price_cents,
+                fill_price_cents,
                 fee,
                 "score_entry",
                 ai_applied as i64,
                 created_at
             ],
         )?;
+        // Only filled new names spend the round's allowance, including swaps.
+        if full_market_round && is_new_entry {
+            new_entries_this_round[index] += 1;
+        }
     }
     out.extend(read_trades_tx(transaction, &request.round_id)?);
     Ok(out)
+}
+
+/// Price rapid moves against the order, rounding slippage up to whole cents.
+pub(super) fn simulated_fill_price_cents(side: &str, quote: &Quote) -> i64 {
+    let price = i128::from(quote.price_cents);
+    let prev_close = i128::from(quote.prev_close_cents);
+    if price <= 0 || prev_close <= 0 {
+        return quote.price_cents;
+    }
+    let scale = i128::from(BPS);
+    let day_move = (price - prev_close) * scale;
+    let above_vwap = || {
+        vwap_inputs(quote).is_some_and(|(amount, shares)| {
+            // VWAP must be within the known session range. A mismatched
+            // amount/volume pair must not add slippage to an otherwise calm fill.
+            quote.low().is_none_or(|low| amount >= i128::from(low) * shares)
+                && quote.high().is_none_or(|high| amount <= i128::from(high) * shares)
+                && (price * shares - amount) * scale >= 200 * amount
+        })
+    };
+    let slip_bps = match side {
+        "buy" if day_move >= 700 * prev_close => 10,
+        "buy" if day_move >= 400 * prev_close || above_vwap() => 5,
+        "sell" if day_move <= -700 * prev_close => 10,
+        "sell" if day_move <= -400 * prev_close => 5,
+        _ => return quote.price_cents,
+    };
+    let slip_cents = (price * slip_bps + scale - 1) / scale;
+    if side == "buy" {
+        let cage_ceiling = price + (price * 2 / 100).max(10);
+        let limit_up = quote
+            .limit_up_cents
+            .filter(|&limit| limit > 0)
+            .unwrap_or(i64::MAX);
+        (price + slip_cents).min(cage_ceiling).min(i128::from(limit_up)) as i64
+    } else {
+        let cage_floor = (price * 98 / 100).max(1);
+        let limit_down = quote.limit_down_cents.filter(|&limit| limit > 0).unwrap_or(1);
+        (price - slip_cents).max(cage_floor).max(i128::from(limit_down)) as i64
+    }
 }
 
 fn plan_buy_quantity(
@@ -3216,6 +3367,17 @@ fn ensure_account(conn: &impl ConnLike) -> IntradayResult<AccountRow> {
     .ok_or_else(|| IntradayError::NotFound("account_not_found".into()))
 }
 
+fn has_position_peak(conn: &impl ConnLike) -> IntradayResult<bool> {
+    let mut statement = conn.prepare("PRAGMA table_info(position)")?;
+    let columns = statement.query_map([], |row| row.get::<_, String>(1))?;
+    for column in columns {
+        if column? == "peak_price_cents" {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn read_books(conn: &impl ConnLike) -> IntradayResult<[SlotBook; 2]> {
     let mut books = [
         SlotBook {
@@ -3239,10 +3401,16 @@ fn read_books(conn: &impl ConnLike) -> IntradayResult<[SlotBook; 2]> {
             .optional()?
             .ok_or_else(|| IntradayError::Integrity("missing_slot_book".into()))?;
     }
-    let mut statement = conn.prepare(
+    // Older read-only files cannot add the nullable schema-2 peak column.
+    let peak_column = if has_position_peak(conn)? {
+        "peak_price_cents"
+    } else {
+        "NULL"
+    };
+    let mut statement = conn.prepare(&format!(
         "SELECT slot, symbol, quantity, sellable_quantity, avg_cost_cents, updated_at, \
-         peak_price_cents FROM position ORDER BY symbol",
-    )?;
+         {peak_column} FROM position ORDER BY symbol"
+    ))?;
     let rows = statement.query_map([], |row| {
         let slot: String = row.get(0)?;
         Ok(Position {
@@ -3267,58 +3435,32 @@ fn read_books(conn: &impl ConnLike) -> IntradayResult<[SlotBook; 2]> {
     Ok(books)
 }
 
-/// Latest price per symbol, optionally restricted to the symbols a caller holds.
-///
-/// The unrestricted form ranks every snapshot row ever written. At 5k symbols
-/// per round that grows without bound, and an account view only needs the marks
-/// for its handful of positions -- so callers that know their symbols pass them
-/// and the read stays proportional to the portfolio, not to the archive.
+/// Look up marks only for held symbols. The covering index avoids touching
+/// quote rows while we compare a symbol's retained positive prices by round
+/// time. A quote with no matching round still uses its own fetched_at.
 fn latest_prices_for(
     conn: &impl ConnLike,
-    symbols: Option<&[String]>,
+    symbols: &BTreeSet<String>,
 ) -> IntradayResult<BTreeMap<String, i64>> {
-    const RANKED: &str = "WITH ranked AS ( \
-             SELECT q.symbol AS symbol, q.price_cents AS price_cents, \
-                    ROW_NUMBER() OVER ( \
-                        PARTITION BY q.symbol \
-                        ORDER BY julianday(COALESCE(r.started_at, q.fetched_at)) DESC, \
-                                 COALESCE(r.started_at, q.fetched_at) DESC, \
-                                 q.round_id DESC, q.rowid DESC \
-                    ) AS recency \
-             FROM quote_snapshot q \
-             LEFT JOIN round r ON r.round_id = q.round_id \
-             WHERE q.price_cents > 0";
-    match symbols {
-        Some([]) => Ok(BTreeMap::new()),
-        Some(list) => {
-            let placeholders = vec!["?"; list.len()].join(",");
-            let sql = format!(
-                "{RANKED} AND q.symbol IN ({placeholders}) \
-                 ) SELECT symbol, price_cents FROM ranked WHERE recency = 1"
-            );
-            let mut statement = conn.prepare(&sql)?;
-            let params: Vec<&dyn rusqlite::ToSql> = list
-                .iter()
-                .map(|item| item as &dyn rusqlite::ToSql)
-                .collect();
-            Ok(statement
-                .query_map(params.as_slice(), |row| Ok((row.get(0)?, row.get(1)?)))?
-                .collect::<Result<BTreeMap<_, _>, _>>()?)
-        }
-        None => {
-            let sql = format!(
-                "{RANKED} \
-                 ) SELECT symbol, price_cents FROM ranked WHERE recency = 1"
-            );
-            let mut statement = conn.prepare(&sql)?;
-            Ok(statement
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                .collect::<Result<BTreeMap<_, _>, _>>()?)
+    let mut prices = BTreeMap::new();
+    if symbols.is_empty() {
+        return Ok(prices);
+    }
+    let mut statement = conn.prepare(&format!(
+        "SELECT q.price_cents FROM quote_snapshot q \
+         LEFT JOIN round r ON r.round_id = q.round_id \
+         WHERE q.symbol = ? AND q.price_cents > 0 \
+         ORDER BY {LATEST_MARK_ORDER} LIMIT 1"
+    ))?;
+    for symbol in symbols {
+        if let Some(price) = statement.query_row([symbol], |row| row.get(0)).optional()? {
+            prices.insert(symbol.clone(), price);
         }
     }
+    Ok(prices)
 }
 
-/// Latest mark plus the latest non-empty display name for every quoted symbol.
+/// Latest mark plus the latest non-empty display name for each held symbol.
 /// An old row without a name is left NULL; no name is inferred from a code.
 struct LatestQuotes {
     prices: BTreeMap<String, i64>,
@@ -3327,7 +3469,12 @@ struct LatestQuotes {
     names: BTreeMap<String, Option<String>>,
 }
 
-fn latest_quotes(conn: &impl ConnLike, symbols: &[String]) -> IntradayResult<LatestQuotes> {
+fn latest_quotes(conn: &impl ConnLike, symbols: &BTreeSet<String>) -> IntradayResult<LatestQuotes> {
+    let prices = latest_prices_for(conn, symbols)?;
+    let mut names = BTreeMap::new();
+    if symbols.is_empty() {
+        return Ok(LatestQuotes { prices, names });
+    }
     // A read-only connection opened against a database whose `name` column was
     // never added has no names to show; it must still return prices and NULLs.
     let has_name = conn
@@ -3337,38 +3484,20 @@ fn latest_quotes(conn: &impl ConnLike, symbols: &[String]) -> IntradayResult<Lat
         .iter()
         .any(|column| column == "name");
     if !has_name {
-        return Ok(LatestQuotes {
-            prices: latest_prices_for(conn, Some(symbols))?,
-            names: BTreeMap::new(),
-        });
+        return Ok(LatestQuotes { prices, names });
     }
-    let prices = latest_prices_for(conn, Some(symbols))?;
-    // Names for the held symbols only. The archive gains a row per symbol per
-    // round, so an unrestricted MAX(rowid) scan is not a cheap read.
-    let placeholders = vec!["?"; symbols.len()].join(",");
-    let name_sql = format!(
-        "SELECT q.symbol, q.name FROM quote_snapshot q \
-         JOIN (SELECT symbol, MAX(rowid) AS rowid FROM quote_snapshot \
-               WHERE name IS NOT NULL AND TRIM(name) <> '' AND TRIM(name) <> '-' \
-               AND TRIM(name) <> 'None' AND symbol IN ({placeholders}) \
-               GROUP BY symbol) latest \
-         ON latest.rowid=q.rowid"
-    );
-    let mut names = conn.prepare(&name_sql)?;
-    let name_params: Vec<&dyn rusqlite::ToSql> = symbols
-        .iter()
-        .map(|item| item as &dyn rusqlite::ToSql)
-        .collect();
-    let known_names = names
-        .query_map(name_params.as_slice(), |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<Result<BTreeMap<String, String>, _>>()?
-        .into_iter()
-        .map(|(symbol, name)| (symbol, sanitized_name(Some(&name))))
-        .collect();
-    Ok(LatestQuotes {
-        prices,
-        names: known_names,
-    })
+    let mut statement = conn.prepare(
+        "SELECT name FROM quote_snapshot WHERE symbol = ? AND name IS NOT NULL \
+         AND TRIM(name) <> '' AND TRIM(name) <> '-' AND TRIM(name) <> 'None' \
+         ORDER BY rowid DESC LIMIT 1",
+    )?;
+    for symbol in symbols {
+        let name: Option<String> = statement.query_row([symbol], |row| row.get(0)).optional()?;
+        if let Some(name) = name {
+            names.insert(symbol.clone(), sanitized_name(Some(&name)));
+        }
+    }
+    Ok(LatestQuotes { prices, names })
 }
 
 /// `prices` holds each symbol's newest real quote_snapshot mark (the POST
@@ -3522,6 +3651,19 @@ fn at_or_after_close(stamp: &str) -> bool {
         return false; // an undatable round cannot claim to be the close
     };
     local.time() >= chrono::NaiveTime::from_hms_opt(15, 0, 0).expect("15:00 is valid")
+}
+
+fn shanghai_round_time(request: &RunRoundRequest) -> Option<NaiveTime> {
+    let stamp = &request.quote_time;
+    if let Ok(at) = DateTime::parse_from_rfc3339(stamp) {
+        return Some(at.with_timezone(&FixedOffset::east_opt(8 * 3600)?).time());
+    }
+    // Legacy quote times and the live round ID already use Shanghai time.
+    ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"]
+        .iter()
+        .find_map(|format| NaiveDateTime::parse_from_str(stamp, format).ok())
+        .or_else(|| NaiveDateTime::parse_from_str(&request.round_id, "%Y-%m-%d-%H%M%S").ok())
+        .map(|at| at.time())
 }
 
 fn quote_day(stamp: &str) -> Option<String> {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from functools import lru_cache
 import http.client
 import io
 import json
@@ -19,31 +20,26 @@ import urllib.request
 import live_quote_feed as feed
 
 RECENT_TRADES = 8
-# Ranked names get the full anti-trap detail; the whole tradable market rides
-# along as a compact integer table. Measured on the live model (1M window):
-# 5,210 symbols -> 294 KB / 147k prompt tokens / 5-7 s, and a repeat round hits
-# the prompt cache, so seeing the whole market costs far less than being blind
-# to it.
+# The shortlist gets full anti-trap detail; the larger ranked head is sent as
+# a compact integer table (about 8 KB for 200 rows, before exceptions).
 DIGEST_CANDIDATES = 40
+FAST_DIGEST_CANDIDATES = 10
 MARKET_TABLE_LIMIT = 6_000  # how many symbols are ranked before the cut
-MARKET_TABLE_HEAD = 400
+MARKET_TABLE_HEAD = 200
 
 # The prompt tells the model to block a name at `bull_trap_risk >= 30`; those
 # names are appended to the table so it can act on the rule it was given.
 BULL_TRAP_BLOCK_RISK = 30
-"""Rows actually sent: the strongest `MARKET_TABLE_HEAD` by rank.
-
-Measured on the live feed, one row is ~42 bytes. 400 rows is ~17 KB, a
-thirtieth of the 215 KB the full 5 217-row table cost, and the token
-saving is what keeps the provider's account pool out of cooldown.
-"""
 # How many held positions to describe by symbol (with live P&L).
 DIGEST_POSITIONS = 12
 MAX_FACTOR_BPS = 1_000_000
+VETO_TRACK_RECORD_NAME = "track-record.json"
+DEFAULT_VETO_TRACK_RECORD = Path("/var/lib/astock-live-evolution") / VETO_TRACK_RECORD_NAME
 
 LIVE_SYSTEM_PROMPT = """你审查 A 股模拟盘本轮风险，输出建议，由 Rust 决定能否成交。只使用输入中可核对的数据。缺失字段表示未知。quote_time_estimated=true 表示行情时间为估计。禁止编造新闻、资金流、成交量或涨跌停状态。
 
 先判断市场广度和振幅，再看槽位、持仓与候选。change_distribution 的涨跌平家数只覆盖能比较现价与昨收的标的，sample_count 是收到的报价总数，*_bps 的 100 等于 1%。
+market_sentiment 中，blown_limit_up_rate_bps 是真实炸板率（触及涨停后开板占比，无触板样本时为 null），不同于 surge_fade_rate_bps（冲高回落占比）。limit_up_ladder 描述封板股：max_streak 是最高连板高度，multi_board_count 是连板家数，tiers 是各高度的家数（从 2 连板起）。
 
 【分策略审批，只共用行情事实和硬风控】
 - 稳健（steady）：开仓看多日趋势、回撤与回踩后的承接；单轮排名、热点或者冲高不能作为买入依据。持仓初次走弱、轻微浮亏或只有一根上影时先观察。只有原买入逻辑失效、后续行情确认走弱，或出现可核对的重大风险，才建议清仓。没有两次观测、买入依据或持有天数时不要编造。
@@ -64,6 +60,7 @@ LIVE_SYSTEM_PROMPT = """你审查 A 股模拟盘本轮风险，输出建议，�
   · 只用新闻里写明的信息判断方向，不要臆造数字；标题与摘要冲突或过于笼统时按"不确定"处理，不要为了凑理由把它说成利好或利空。
   · news 为空表示本轮没有关联新闻，不等于"没有事件"，不要据此推断。
 - own_track_record 是你自己的历史成绩单，按市场状态分组：blocked_symbols.mean_bps 是你禁买后那些股票的平均涨跌（正数说明你拦错了，错过了涨幅）；named_buys.mean_bps 是你点名买入后的平均涨跌（负数说明你点错了）。cases 太少的状态不会出现，不要外推。每轮务必先读它：若某状态下你拦错的平均幅度明显为正，本轮该状态就要明显收紧禁买标准（只拦硬证据，如涨停封板、破均价线、长上影），而不是凭排名靠前就拦；若点名买入长期为负，就不要点名，让内核按自身信号执行。side_changed_baseline 对照同一行情与持仓下启用 AI 和关闭 AI 的信号。sides_changed 是方向不同的信号数，含未成交信号；ai_owned_fills 只数实际成交方向和无 AI 信号方向不同的成交。它用于判断 AI 对决策的影响，不能说明关闭 AI 后的实际成交或盈亏。缺少成绩单或样本不足时，按本轮证据和内核规则判断，不凭空补数据。
+- own_track_record.veto_calibration 按交易日和代码对实际生效的禁买去重。veto_precision_bps 是明显下跌样本占明显涨跌样本的比例，veto_avg_forward_bps 为负表示被拦股票平均下跌。suggested_veto_posture 为 too_strict 时仅禁买有硬证据的风险股，为 effective 时保持现有纪律；balanced 或 insufficient_data 不据此改变纪律。校准不代替本轮证据或内核风控。
 - 全市场表里凡触发禁买条件的代码都要写进 "blocked_symbols"（最多 40 个），不要只挑几个。"suggestions" 最多 8 条，每条用 {"symbol":"输入中的完整代码","slot":"steady|aggressive","side":"buy|sell|hold","score_delta":0,"target_weight_bps":0} 的结构。score_delta 限 ±20；target_weight_bps 是该股在所属槽位的目标权重万分比（0~10000，2500 = 25% 槽位资产），**这是你表达"要买多少"的唯一字段**，只写 weight_bps 内核不会按目标权重执行。
 - suggestions 中的 buy/sell 必须附 bull_case（做多/吸筹依据）、bear_case（做空/出货反证）及 invalidation_price_cents（明确失效价，正整数，单位分）。有 main_force、vwap_bps、pulse_vol_x 时引用其事实；缺失不编造，无法给出有依据的失效价就不提出 buy/sell。main_force 仅表示量价形态，不等于真实资金流。
 - "reason" 用一句中文写建议和主要依据。"market_state" 用 {"evidence":"可核对的数值或代码","counterpoint":"主要反证或缺失的数据"}，两项各一句。"""
@@ -318,7 +315,15 @@ def ranked_candidates(quotes: Sequence[Mapping[str, Any]], *,
     return [entry for _, entry in scored[:limit]]
 
 
+def _iso_day(value: Any) -> str | None:
+    if (isinstance(value, str) and len(value) >= 10
+            and value[4:5] == "-" and value[7:8] == "-"):
+        return value[:10]
+    return None
+
+
 def held_positions(account: Any, quotes: Sequence[Mapping[str, Any]], *,
+                   quote_day: str | None = None,
                    limit: int = DIGEST_POSITIONS) -> list[dict[str, Any]]:
     """Mark holdings using only usable prices from this round's snapshot."""
     out: list[dict[str, Any]] = []
@@ -329,6 +334,8 @@ def held_positions(account: Any, quotes: Sequence[Mapping[str, Any]], *,
              and isinstance(quote.get("symbol"), str)
              and type(quote.get("price_cents")) is int and quote["price_cents"] > 0
              and quote.get("tradable") is not False}
+    target_day = _iso_day(quote_day)
+    account_day = _iso_day(account.get("as_of_round_id"))
     for item in account.get("positions") or []:
         if not isinstance(item, Mapping):
             continue
@@ -338,12 +345,22 @@ def held_positions(account: Any, quotes: Sequence[Mapping[str, Any]], *,
         quantity = item.get("quantity")
         cost = item.get("avg_cost_cents")
         last = marks.get(symbol)
+        sellable = item.get("sellable_quantity")
+        # Before the first round of a new trading day commits, /v2/live/account
+        # still shows yesterday's T+1 lock (sellable_quantity=0) even though
+        # the kernel will roll over T+1 when this round executes. Project the
+        # rollover so Round 1 AI sees accurate sellable shares.
+        pos_day = _iso_day(item.get("updated_at"))
+        if (target_day is not None and type(quantity) is int and quantity > 0
+                and ((account_day is not None and account_day < target_day)
+                     or (pos_day is not None and pos_day < target_day))):
+            sellable = quantity
         entry: dict[str, Any] = {
             "symbol": symbol,
             "slot": item.get("slot"),
             "quantity": quantity,
             "avg_cost_cents": cost,
-            "sellable_quantity": item.get("sellable_quantity"),
+            "sellable_quantity": sellable,
         }
         name = item.get("name")
         if isinstance(name, str) and name.strip():
@@ -359,18 +376,34 @@ def held_positions(account: Any, quotes: Sequence[Mapping[str, Any]], *,
     return out
 
 
-def compute_market_sentiment(quotes: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """Real-time cross-sectional market sentiment, plus the surge-fade share.
+def _board_limit(symbol: Any) -> tuple[int, int]:
+    """Standard ceiling in percent, and estimated historical cutoff in bps."""
+    code = symbol if isinstance(symbol, str) else ""
+    if code.startswith(("300", "301", "688", "689")):
+        return 20, 1_950
+    if code.startswith(("8", "4", "92")):
+        return 30, 2_900
+    return 10, 950
 
-    ``surge_fade_rate_bps`` is the share of names that reached +6% intraday and
-    then gave back at least 2% from that high. It is a *price* statistic, not a
-    limit-up board statistic: A-share 炸板率 counts only names that actually
-    touched their limit-up price and then opened, which this measure does not
-    know and cannot know from a quote snapshot. The field is named for what it
-    measures so no reader can mistake one for the other, and it is one input to
-    the temperature, never a verdict about 主力 intent.
-    """
+
+def _limit_up_streak(closes: Any, cutoff_bps: int) -> int:
+    # The feed's closes are oldest first and end before today's session.
+    streak = 1  # Today's seal is already known.
+    if isinstance(closes, (list, tuple)):
+        for i in range(len(closes) - 1, 0, -1):
+            prev, close = closes[i - 1], closes[i]
+            if (not isinstance(prev, (int, float)) or not isinstance(close, (int, float))
+                    or not (prev > 0 and (close - prev) * 10_000 >= cutoff_bps * prev)):
+                break
+            streak += 1
+    return streak
+
+
+def compute_market_sentiment(quotes: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Market breadth, surge-fade share and separate limit-up statistics."""
     total = up = down = flat = strong = weak = limit_up = limit_down = high_surge = surge_fade = 0
+    touched = blown = 0
+    tiers: Counter[int] = Counter()
     for q in quotes:
         if not isinstance(q, Mapping) or q.get("tradable") is False:
             continue
@@ -392,16 +425,25 @@ def compute_market_sentiment(quotes: Sequence[Mapping[str, Any]]) -> dict[str, A
             weak += 1
         lu = q.get("limit_up_cents")
         ld = q.get("limit_down_cents")
-        # The 9.5% fallback is only for a row with no published limit. Applied
-        # to a name whose real band is 5% (ST) or 30% (北交所) it invents a
-        # limit-up: on 2026-11-23 it reported 237 against 142 at the ceiling.
-        if (isinstance(lu, int) and lu > 0 and price >= lu) or (
-                not (isinstance(lu, int) and lu > 0) and chg_bps >= 950):
+        board_pct, history_cutoff_bps = _board_limit(q.get("symbol"))
+        if not (type(lu) in (int, float) and lu > 0):
+            # Estimate today's ceiling in cents only when the published price
+            # is missing. The looser historical cutoff is not a price ceiling.
+            lu = (prev * (100 + board_pct) + 50) // 100
+        sealed = price >= lu
+        if sealed:
             limit_up += 1
+            streak = _limit_up_streak(q.get("trailing_closes"), history_cutoff_bps)
+            if streak >= 2:
+                tiers[streak] += 1
         if (isinstance(ld, int) and ld > 0 and price <= ld) or (
                 not (isinstance(ld, int) and ld > 0) and chg_bps <= -950):
             limit_down += 1
         high = q.get("high_cents")
+        if isinstance(high, (int, float)) and high >= lu:
+            touched += 1
+            if price < lu:
+                blown += 1
         if isinstance(high, (int, float)) and high > prev:
             high_bps = int(round((float(high) - float(prev)) / float(prev) * 10_000))
             if high_bps >= 600:
@@ -409,10 +451,21 @@ def compute_market_sentiment(quotes: Sequence[Mapping[str, Any]]) -> dict[str, A
                 pullback_bps = int(round((float(high) - float(price)) / max(float(high), 1.0) * 10_000))
                 if pullback_bps >= 200:
                     surge_fade += 1
+    limit_stats = {
+        "touched_limit_up_count": touched,
+        "blown_limit_up_count": blown,
+        "blown_limit_up_rate_bps": round(blown * 10_000 / touched) if touched else None,
+        "limit_up_ladder": {
+            "max_streak": max(tiers, default=1 if limit_up else 0),
+            "multi_board_count": sum(tiers.values()),
+            "tiers": {str(streak): tiers[streak] for streak in sorted(tiers)},
+        },
+    }
     if total == 0:
         return {"score": 50, "label": "暂无数据", "up_ratio_bps": 0,
                 "surge_fade_rate_bps": 0, "surge_fade_count": 0,
-                "surge_fade_basis": "冲高≥6%且较日内高点回落≥2%的占比，不是炸板率"}
+                "surge_fade_basis": "冲高≥6%且较日内高点回落≥2%的占比，不是炸板率",
+                **limit_stats}
     up_ratio_bps = int(round(up * 10_000 / total))
     surge_fade_rate_bps = int(round(surge_fade * 10_000 / high_surge)) if high_surge > 0 else 0
     breadth_term = max(-20, min(20, (up_ratio_bps - 5000) // 200))
@@ -436,6 +489,7 @@ def compute_market_sentiment(quotes: Sequence[Mapping[str, Any]]) -> dict[str, A
         # most likely to be read as 炸板率, and reading it that way is wrong.
         "surge_fade_basis": ("冲高≥6%且较日内高点回落≥2%的只数占全部冲高≥6%只数的比例；"
                              "不等于炸板率（炸板率只统计触板后开板），不能单独据以判定主力意图"),
+        **limit_stats,
     }
 
 
@@ -465,9 +519,8 @@ def build_slot_candidates(quotes: Sequence[Mapping[str, Any]], *, limit: int = 3
             aggr_pool.append((mom * 0.6 + trend * 0.4 - trap_risk * 2.0, item))
     steady_pool.sort(key=lambda x: x[0], reverse=True)
     aggr_pool.sort(key=lambda x: x[0], reverse=True)
-    # The rows are already in `market_table`, so a pool only needs to name them
-    # and say why each one qualified. Sending the full dicts again repeated the
-    # same 400 symbols a third time and cost more than the table itself.
+    # Name the pool members and why they qualified without repeating all the
+    # detail carried in the ranked views.
     def brief(pool: list[tuple[float, dict[str, Any]]]) -> list[dict[str, Any]]:
         return [
             {
@@ -544,6 +597,7 @@ MARKET_TABLE_COLUMNS = (
 
 def market_table(quotes: Sequence[Mapping[str, Any]], *,
                  limit: int = MARKET_TABLE_LIMIT,
+                 head_limit: int = MARKET_TABLE_HEAD,
                  keep: Sequence[str] = (),
                  ranked: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any]:
     """The names worth reading, strongest first, as one compact integer row each.
@@ -557,15 +611,15 @@ def market_table(quotes: Sequence[Mapping[str, Any]], *,
     payload -- 215 KB of rows, ~81k tokens by the provider's count -- and the
     token burn put the upstream account pool into rate-limit cooldown from
     2026-11-24, silently removing the AI from most rounds. A ranked head plus
-    the names the deterministic rules already flag gives the model the same
-    decisions to make on 1/30th of the input.
+    the names the deterministic rules already flag gives the model the relevant
+    decisions without sending the whole universe.
 
     `keep` is how holdings and rule-flagged names join: they are the rows the
     model must still see even when their momentum rank is low.
     """
     ranked = list(ranked[:limit]) if ranked is not None else ranked_candidates(quotes, limit=limit)
     wanted = {symbol.upper() for symbol in keep if symbol}
-    head = ranked[:min(limit, MARKET_TABLE_HEAD)]
+    head = ranked[:head_limit]
     seen = {item.get("symbol") for item in head}
     # Appended, not re-sorted: the head keeps its "strongest first" meaning and
     # the extra rows are clearly the ones included by exception.
@@ -585,7 +639,7 @@ def market_table(quotes: Sequence[Mapping[str, Any]], *,
 
 
 def market_digest(snapshot: Mapping[str, Any], *, account: Any,
-                  trades: Any) -> dict[str, Any]:
+                  trades: Any, compact: bool = False) -> dict[str, Any]:
     """A state summary the observer can actually reason about.
 
     It carries market breadth, the two slot books, recent fills, the ranked
@@ -635,28 +689,39 @@ def market_digest(snapshot: Mapping[str, Any], *, account: Any,
                     "price_cents": item.get("price_cents"),
                     "reason": item.get("reason"),
                 })
-    held = held_positions(account, quotes)
+    held = held_positions(account, quotes,
+                          quote_day=_iso_day(snapshot.get("quote_time")))
     # One full ranking feeds every view below. Scoring the whole market four
     # times made preparation a measurable part of the three-minute round.
     ranked_all = ranked_candidates(quotes, limit=MARKET_TABLE_LIMIT)
-    ranked_head = ranked_all[:DIGEST_CANDIDATES]
+    ranked_head = ranked_all[:FAST_DIGEST_CANDIDATES if compact else DIGEST_CANDIDATES]
     quote_by_symbol = {q["symbol"]: q for q in quotes
                        if isinstance(q, Mapping) and isinstance(q.get("symbol"), str)}
     for row in held + ranked_head:
         quote = quote_by_symbol.get(row["symbol"])
         if quote is not None:
             row.update(_microstructure_fields(quote))
-    # A held name must stay visible even when its momentum rank is poor: the
-    # model is asked for exits and adds on those, and a rule-flagged name is
-    # exactly what the prompt tells it to write into blocked_symbols.
-    keep = [item.get("symbol") for item in held if isinstance(item, Mapping)]
-    keep += [item.get("symbol") for item in ranked_head
-             if (item.get("bull_trap_risk") or 0) >= BULL_TRAP_BLOCK_RISK]
-    return {
+    # Holdings always stay visible. In the fast view, use the remaining full
+    # shortlist budget for flagged names outside the top ten. On a broad
+    # selloff the rules can flag thousands of rows, defeating the fast track.
+    keep = [item["symbol"] for item in held]
+    visible = set(keep)
+    if compact:
+        visible.update(item["symbol"] for item in ranked_head)
+    flagged = [item["symbol"] for item in ranked_all
+               if item["bull_trap_risk"] >= BULL_TRAP_BLOCK_RISK
+               and item["symbol"] not in visible]
+    keep.extend(flagged[:DIGEST_CANDIDATES - FAST_DIGEST_CANDIDATES] if compact else flagged)
+    table = market_table(quotes, keep=keep, ranked=ranked_all,
+                         head_limit=FAST_DIGEST_CANDIDATES if compact else MARKET_TABLE_HEAD)
+    if compact:
+        # This hint reaches both transports without changing their static prefix.
+        table["note"] += " 快速复核：保持 JSON 格式，只简述本轮变化及必要建议。"
+    digest = {
+        "ai_track": "fast" if compact else "full",
         "quote_time": snapshot.get("quote_time"),
         "quote_time_estimated": bool(snapshot.get("quote_time_estimated")),
-        "market_table": market_table(quotes, keep=[s for s in keep if s],
-                                     ranked=ranked_all),
+        "market_table": table,
         "sample_count": len(quotes),
         "change_distribution": {"up": up, "down": down, "flat": flat},
         "average_amplitude_bps": (round(sum(amplitudes) * 10_000 / len(amplitudes))
@@ -664,15 +729,15 @@ def market_digest(snapshot: Mapping[str, Any], *, account: Any,
         "account_as_of_round_id": account.get("as_of_round_id") if isinstance(account, Mapping) else None,
         "slots": slots,
         "held_positions": held,
-        # Only 40 rows, and the model reads them as the shortlist it may act on,
-        # so they keep the fields a decision needs rather than being reduced to
-        # a pointer into `market_table`.
+        # Shortlisted names keep the detail a decision needs.
         "ranked_candidates": ranked_head,
-        "slot_candidates": build_slot_candidates(quotes, ranked=ranked_all),
         "market_sentiment": compute_market_sentiment(quotes),
         "recent_bull_trap_lessons": extract_bull_trap_lessons(held, trades, quotes),
         "recent_trades": recent,
     }
+    if not compact:
+        digest["slot_candidates"] = build_slot_candidates(quotes, ranked=ranked_all)
+    return digest
 
 
 def _parse_model_json(content: Any) -> Any:
@@ -869,6 +934,32 @@ first changed byte, so a per-round key here caches nothing after it.
 """
 
 
+@lru_cache(maxsize=2)
+def _read_veto_track_record(path: Path, _mtime_ns: int) -> tuple[str, dict] | None:
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        day, calibration = record["as_of_day"], record["veto_calibration"]
+        if isinstance(day, str) and isinstance(calibration, dict) and calibration:
+            return day, calibration
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return None
+
+
+def _settled_veto_calibration(quote_time: Any) -> dict | None:
+    observed = feed.source_datetime(quote_time)
+    if observed is None:
+        return None
+    path = Path(os.getenv("ASTOCK_VETO_TRACK_RECORD") or DEFAULT_VETO_TRACK_RECORD)
+    try:
+        record = _read_veto_track_record(path, path.stat().st_mtime_ns)
+    except OSError:
+        return None
+    if record and record[0] < observed.astimezone(feed.SHANGHAI).date().isoformat():
+        return record[1]
+    return None
+
+
 def attach_track_record(digest: dict[str, Any], card: Mapping[str, Any] | None) -> dict[str, Any]:
     """Give the observer its own measured track record.
 
@@ -878,10 +969,13 @@ def attach_track_record(digest: dict[str, Any], card: Mapping[str, Any] | None) 
     scored at the same session's close; a regime below the case floor is omitted
     rather than shown as a confident-looking average of a handful of names.
     """
-    # A card with no scored regime carries no evidence. Handing the model
-    # "sessions: 0" invited it to narrate its own emptiness and hedge, so send
-    # nothing until a session has actually been settled.
-    if card and card.get("by_regime"):
+    # The veto rollup is separate from the older per-regime statistics and
+    # remains useful when no regime meets that scorecard's larger case floor.
+    if card is not None:
+        calibration = _settled_veto_calibration(digest.get("quote_time"))
+        if calibration:
+            card = {**card, "veto_calibration": calibration}
+    if card and (card.get("by_regime") or card.get("veto_calibration")):
         digest["own_track_record"] = card
     return digest
 

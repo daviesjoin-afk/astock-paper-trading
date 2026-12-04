@@ -230,6 +230,7 @@ type SymbolArchive = {
   symbol: string;
   name: string | null;
   trade_count: number;
+  total_pnl_cents?: number | null;
   buy_quantity: number;
   sell_quantity: number;
   realized_fee_cents: number;
@@ -637,6 +638,12 @@ const pickLabel = (
   const clean = typeof serverLabel === "string" ? serverLabel.trim() : "";
   return clean && clean !== EMPTY ? clean : fallback;
 };
+
+/** HTML templates need an escaped server label; their fallback is already safe. */
+const pickHtmlLabel = (
+  serverLabel: string | null | undefined,
+  safeFallback: string,
+): string => escapeHtml(pickLabel(serverLabel, "")) || safeFallback;
 
 /** RFC3339 / ISO timestamps are shown as-is when they cannot be parsed. */
 const timeLabel = (value: string | null | undefined): string => {
@@ -1197,7 +1204,7 @@ function renderDashboard(): string {
 
   const aiState = round
     ? flag(
-      pickLabel(round.ai_label, aiLabel(round.ai_ok)),
+      pickHtmlLabel(round.ai_label, aiLabel(round.ai_ok)),
       aiClass(round.ai_ok),
     )
     : EMPTY;
@@ -1209,7 +1216,7 @@ function renderDashboard(): string {
       <div><dt>看了多少只股票</dt><dd>${round ? count(round.quote_count) : EMPTY}</dd></div>
       <div><dt>做了几笔买卖</dt><dd>${round ? count(round.trade_count) : EMPTY}</dd></div>
       <div><dt>AI 有没有参与</dt><dd>${aiState}</dd></div>
-      <div><dt>当时市场</dt><dd>${round ? pickLabel(round.regime_label, text(round.regime)) : EMPTY}</dd></div>
+      <div><dt>当时市场</dt><dd>${round ? pickHtmlLabel(round.regime_label, text(round.regime)) : EMPTY}</dd></div>
       <div><dt>这一轮后账户</dt><dd>${round ? money(round.equity_cents) : EMPTY}</dd></div>
     </dl>`,
     `<span class="count">${data.rounds && data.rounds.length > 0 ? `已跑 ${data.rounds.length} 轮` : "还没有开始"}</span>`,
@@ -1371,10 +1378,10 @@ function renderSignals(): string {
           <thead><tr><th>股票</th><th>策略</th><th class="num-col">评分</th><th>结论</th><th>为什么没成交</th><th class="num-col">AI 看法</th><th>AI</th></tr></thead>
           <tbody>${visible.map((item) => `<tr>
             <td class="live-nowrap"><button type="button" class="live-link" data-symbol="${escapeHtml(item.symbol)}" aria-label="查看 ${escapeHtml(stockText(item.name, item.symbol))} 的个股档案">${stockLabel(item.name, item.symbol)}</button></td>
-            <td>${pickLabel(item.slot_label, slotLabel(item.slot))}</td>
+            <td>${pickHtmlLabel(item.slot_label, slotLabel(item.slot))}</td>
             <td class="num-col">${scoreCell(item.score)}</td>
-            <td>${pickLabel(item.side_label, sideLabel(item.side))}</td>
-            <td class="live-dim">${pickLabel(item.blocked_label, blockedFallback(item.blocked_reason))}</td>
+            <td>${pickHtmlLabel(item.side_label, sideLabel(item.side))}</td>
+            <td class="live-dim">${pickHtmlLabel(item.blocked_label, blockedFallback(item.blocked_reason))}</td>
             <td class="num-col">${aiViewCell(item.ai_bias, item.ai_confidence)}</td>
             <td>${item.ai_applied ? flag("参与", "applied") : `<span class="live-dim">未参与</span>`}</td>
           </tr>`).join("")}</tbody></table></div>${filtered.length === 0 ? empty("当前筛选没有匹配的股票。") : ""}`;
@@ -1393,13 +1400,13 @@ function renderTrades(): string {
         <thead><tr><th>时间</th><th>策略</th><th>股票</th><th>操作</th><th class="num-col">股数</th><th class="num-col">成交价</th><th class="num-col">手续费</th><th>为什么</th><th>AI</th></tr></thead>
         <tbody>${trades.map((item) => `<tr>
           <td class="live-nowrap">${timeLabel(item.created_at)}</td>
-          <td>${pickLabel(item.slot_label, slotLabel(item.slot))}</td>
+          <td>${pickHtmlLabel(item.slot_label, slotLabel(item.slot))}</td>
           <td class="live-nowrap"><button type="button" class="live-link" data-symbol="${escapeHtml(item.symbol)}" aria-label="查看 ${escapeHtml(stockText(item.name, item.symbol))} 的个股档案">${stockLabel(item.name, item.symbol)}</button></td>
-          <td>${pickLabel(item.side_label, sideLabel(item.side))}</td>
+          <td>${pickHtmlLabel(item.side_label, sideLabel(item.side))}</td>
           <td class="num-col">${count(item.quantity)}</td>
           <td class="num-col">${money(item.price_cents)}</td>
           <td class="num-col">${money(item.fee_cents)}</td>
-          <td class="live-dim">${pickLabel(item.reason_label, text(item.reason))}</td>
+          <td class="live-dim">${pickHtmlLabel(item.reason_label, text(item.reason))}</td>
           <td>${item.ai_applied ? flag("AI 参与", "applied") : `<span class="live-dim">按规则</span>`}</td>
         </tr>`).join("")}</tbody></table></div>`;
   return `${statusPanel()}${section("实时成交", "系统在盘中的每一笔模拟买卖。标「AI 参与」的是 AI 建议实际改变了那一笔。", body, `<span class="count">共 ${trades.length} 笔</span>`)}`;
@@ -1416,12 +1423,12 @@ function renderRounds(): string {
           <td class="num-col">${count(round.quote_count)}</td>
           <td class="num-col">${count(round.trade_count)}</td>
           <td>${flag(
-            pickLabel(round.ai_label, aiLabel(round.ai_ok)),
+            pickHtmlLabel(round.ai_label, aiLabel(round.ai_ok)),
             aiClass(round.ai_ok),
           )}${round.ai_error && !round.ai_label ? `<br><span class="live-dim">${text(round.ai_error)}</span>` : ""}</td>
           <td class="num-col">${money(round.equity_cents)}</td>
-          <td>${pickLabel(round.regime_label, text(round.regime))}</td>
-          <td class="live-dim live-note">${pickLabel(round.note_label, text(round.note))}</td>
+          <td>${pickHtmlLabel(round.regime_label, text(round.regime))}</td>
+          <td class="live-dim live-note">${pickHtmlLabel(round.note_label, text(round.note))}</td>
           <td><button type="button" class="live-link" data-round="${escapeHtml(round.round_id)}">看这一轮</button></td>
         </tr>`).join("")}</tbody></table></div>`;
   return `${statusPanel()}${section("调度记录", "系统每 3 分钟跑一轮，每轮一行。点「看这一轮」可以看它当时对每只股票的判断。", body, `<span class="count">共 ${rounds.length} 轮</span>`)}`;
@@ -1579,7 +1586,7 @@ function renderRisk(): string {
       : `<div class="table-scroll table-tall"><table class="live-table">
           <thead><tr><th>原因</th><th class="num-col">次数</th></tr></thead>
           <tbody>${counters.map((item) => `<tr>
-            <td>${pickLabel(item.label, text(item.reason))}</td>
+            <td>${pickHtmlLabel(item.label, text(item.reason))}</td>
             <td class="num-col">${count(item.count)}</td>
           </tr>`).join("")}</tbody></table></div>`;
   const summaryText = summary
@@ -1607,6 +1614,7 @@ function renderSymbol(): string {
   else {
     const metrics = `<dl class="metric-grid wide panel-metrics">
       <div><dt>成交笔数</dt><dd>${count(archive.trade_count)}</dd></div>
+      <div><dt>总盈亏</dt><dd class="${pnlClass(archive.total_pnl_cents)}">${signedMoney(archive.total_pnl_cents)}</dd></div>
       <div><dt>买入股数</dt><dd>${count(archive.buy_quantity)}</dd></div>
       <div><dt>卖出股数</dt><dd>${count(archive.sell_quantity)}</dd></div>
       <div><dt>累计手续费</dt><dd>${money(archive.realized_fee_cents)}</dd></div>
@@ -1617,14 +1625,14 @@ function renderSymbol(): string {
       <tbody>${archive.events.map((item) => `<tr>
         <td class="live-nowrap">${timeLabel(item.started_at)}</td>
         <td>${item.kind === "trade" ? "成交" : item.kind === "decision" ? "信号" : text(item.kind)}</td>
-        <td>${pickLabel(item.slot_label, slotLabel(item.slot))}</td>
-        <td>${pickLabel(item.side_label, sideLabel(item.side))}</td>
+        <td>${pickHtmlLabel(item.slot_label, slotLabel(item.slot))}</td>
+        <td>${pickHtmlLabel(item.side_label, sideLabel(item.side))}</td>
         <td class="num-col">${item.kind === "trade" ? count(item.quantity) : EMPTY}</td>
         <td class="num-col">${item.kind === "trade" ? money(item.price_cents) : EMPTY}</td>
         <td class="num-col">${item.kind === "decision" ? scoreCell(item.score) : EMPTY}</td>
-        <td class="live-note">${pickLabel(item.blocked_label, symbolNoteLabel(item.note))}</td>
+        <td class="live-note">${pickHtmlLabel(item.blocked_label, symbolNoteLabel(item.note))}</td>
       </tr>`).join("")}</tbody></table></div>`;
-    result = `${section("档案汇总", stockText(archive.name, archive.symbol), metrics)}${section("事件记录", "成交与信号按时间从新到旧排列。", events, `<span class="count">共 ${archive.events.length} 条</span>`)}`;
+    result = `${section("档案汇总", escapeHtml(stockText(archive.name, archive.symbol)), metrics)}${section("事件记录", "成交与信号按时间从新到旧排列。", events, `<span class="count">共 ${archive.events.length} 条</span>`)}`;
   }
   return `${statusPanel()}${section("个股档案", "盘中内核自己的成交与决策记录，不混用日线账本。", toolbar)}${result}`;
 }

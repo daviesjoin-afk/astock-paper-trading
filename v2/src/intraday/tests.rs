@@ -125,9 +125,18 @@ fn stage_b_partial_profit_respects_t1_markup_and_threshold() {
 fn stage_b_probe_budget_has_explicit_positive_and_negative_boundaries() {
     use super::store::probe_entry_budget_cents as budget;
     for state in [None, Some("neutral"), Some("washout"), Some("distribution")] {
-        assert_eq!(budget(400_000, true, state, true), 200_000);
-        assert_eq!(budget(900_001, true, state, true), 450_000);
-        assert_eq!(budget(399_999, true, state, true), 399_999);
+        for (available, expected) in [
+            (399_999, 399_999),
+            (400_000, 400_000),
+            (400_001, 400_000),
+            (799_999, 400_000),
+            (800_000, 400_000),
+            (800_001, 400_000),
+            (800_002, 400_001),
+            (900_001, 450_000),
+        ] {
+            assert_eq!(budget(available, true, state, true), expected, "{available}");
+        }
         assert_eq!(budget(900_000, false, state, true), 900_000);
         assert_eq!(budget(900_000, true, state, false), 900_000);
     }
@@ -610,6 +619,569 @@ fn deep_buy_advice(symbol: &str, target_weight_bps: i64) -> Advice {
         }],
         ..Default::default()
     }
+}
+
+fn seed_small_positions(db: &mut IntradayStore, quotes: Vec<Quote>) -> super::RoundOutcome {
+    let mut advice = deep_buy_advice(&quotes[0].symbol, 750);
+    for quote in &quotes[1..] {
+        advice
+            .suggestions
+            .extend(deep_buy_advice(&quote.symbol, 750).suggestions);
+    }
+    let count = quotes.len();
+    let mut round = request("seed", "2026-11-20T10:00:00+08:00", quotes);
+    round.advice = Some(advice);
+    let outcome = db.run_round(&round).unwrap();
+    assert_eq!(outcome.trades.len(), count * 2);
+    outcome
+}
+
+fn surge_fade_quotes(surges: usize, fades: usize, total: usize) -> Vec<Quote> {
+    (0..total)
+        .map(|i| {
+            let price = if (fades..surges).contains(&i) {
+                10_500
+            } else {
+                10_000
+            };
+            let mut item = quote(&format!("601{i:03}.SH"), price, 10_000);
+            if i < surges {
+                item.high_cents = Some(10_600);
+            }
+            item
+        })
+        .collect()
+}
+
+fn full_market_quotes(mut candidates: Vec<Quote>) -> Vec<Quote> {
+    candidates.extend(surge_fade_quotes(0, 0, 100 - candidates.len()));
+    candidates
+}
+
+#[test]
+fn entry_pacing_limits_each_full_market_slot_without_blocking_add_ons() {
+    const HELD: &str = "600009.SH";
+    const FIRST: &str = "600001.SH";
+    const SECOND: &str = "600002.SH";
+
+    for full_market in [false, true] {
+        let mut db = store();
+        seed_small_positions(&mut db, vec![strong_quote(HELD)]);
+        let quotes = [HELD, FIRST, SECOND].map(strong_quote).to_vec();
+        let quotes = if full_market {
+            full_market_quotes(quotes)
+        } else {
+            quotes
+        };
+        // Tied scores put the held symbol last, after the new seat was taken.
+        let result = db
+            .run_round(&request("pace", "2026-11-23T09:30:00+08:00", quotes))
+            .unwrap();
+        for slot in Slot::ALL {
+            let buys: Vec<_> = result
+                .trades
+                .iter()
+                .filter(|trade| trade.slot == slot && trade.side == "buy")
+                .map(|trade| trade.symbol.as_str())
+                .collect();
+            assert_eq!(
+                buys,
+                if full_market {
+                    vec![FIRST, HELD]
+                } else {
+                    vec![FIRST, SECOND, HELD]
+                }
+            );
+            let second = result
+                .decisions
+                .iter()
+                .find(|decision| decision.slot == slot && decision.symbol == SECOND)
+                .unwrap();
+            assert_eq!(
+                second.blocked_reason.as_deref(),
+                full_market.then_some("entry_pacing_limit")
+            );
+        }
+        assert!(db.reconcile().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn opening_reserve_caps_both_slots_until_0945_shanghai_time() {
+    let mut db = store();
+    let symbols = [
+        "600000.SH",
+        "600001.SH",
+        "600002.SH",
+        "600003.SH",
+        "600004.SH",
+    ];
+    seed_small_positions(
+        &mut db,
+        symbols[..2].iter().map(|s| strong_quote(s)).collect(),
+    );
+    for (id, stamp, already_held, blocked) in [
+        ("opening", "2026-11-23T09:30:00+08:00", 2, false),
+        ("2026-11-23-094500", "2026-11-23T01:44:59Z", 3, true),
+        ("2026-11-23-094459", "2026-11-23", 3, true),
+        ("release", "2026-11-23T09:45:00+08:00", 3, false),
+        ("later", "2026-11-23T01:48:00Z", 4, false),
+    ] {
+        let candidate = symbols[already_held];
+        let mut quotes: Vec<_> = symbols[..already_held]
+            .iter()
+            .map(|s| quote(s, 1_020, 1_020))
+            .collect();
+        quotes.push(strong_quote(candidate));
+        let mut round = request(id, stamp, full_market_quotes(quotes));
+        round.advice = Some(deep_buy_advice(candidate, 1_000));
+        let result = db.run_round(&round).unwrap();
+        for slot in Slot::ALL {
+            let candidate_decision = result
+                .decisions
+                .iter()
+                .find(|d| d.slot == slot && d.symbol == candidate)
+                .unwrap();
+            assert_eq!(
+                candidate_decision.blocked_reason.as_deref(),
+                blocked.then_some("open_session_reserve"),
+                "{id} {slot:?}"
+            );
+            assert_eq!(
+                result.trades.iter().any(|trade| {
+                    trade.slot == slot && trade.symbol == candidate && trade.side == "buy"
+                }),
+                !blocked,
+                "{id} {slot:?}"
+            );
+            assert_eq!(
+                result
+                    .account
+                    .positions
+                    .iter()
+                    .filter(|p| p.slot == slot)
+                    .count(),
+                already_held + usize::from(!blocked),
+                "{id} {slot:?}"
+            );
+        }
+        assert!(db.reconcile().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn market_surge_fade_halt_blocks_rule_entries_and_add_ons_but_not_protective_exits() {
+    const HELD: &str = "600000.SH";
+    const NEW: &str = "600001.SH";
+    const HARD: &str = "600002.SH";
+    const TRAIL: &str = "600003.SH";
+    const TRIM: &str = "600004.SH";
+
+    for halted in [false, true] {
+        let mut db = store();
+        seed_small_positions(
+            &mut db,
+            [HELD, HARD, TRAIL, TRIM].map(strong_quote).to_vec(),
+        );
+        db.conn
+            .execute(
+                "UPDATE position SET peak_price_cents=1110 WHERE symbol=?",
+                [TRAIL],
+            )
+            .unwrap();
+
+        let mut quotes = vec![
+            strong_quote(HELD),
+            strong_quote(NEW),
+            quote(HARD, 1_230, 1_230),
+            quote(TRAIL, 1_040, 1_040),
+            quote(TRIM, 1_085, 1_080),
+        ];
+        // The control has 19 valid quotes; the halt test has exactly 20.
+        quotes.extend(surge_fade_quotes(10, 7, if halted { 15 } else { 14 }));
+        let round = request("market", "2026-11-23T10:00:00+08:00", quotes);
+        let result = db.run_round(&round).unwrap();
+        assert!(!result.ai.ai_ok());
+
+        for symbol in [HELD, NEW] {
+            for decision in result.decisions.iter().filter(|row| row.symbol == symbol) {
+                assert_eq!(decision.side, if halted { "hold" } else { "buy" });
+                assert_eq!(
+                    decision.blocked_reason.as_deref(),
+                    halted.then_some("market_surge_fade_halt"),
+                );
+                assert_eq!(decision.note.contains("scale_in"), symbol == HELD);
+                if halted {
+                    assert_eq!(decision.blocked_label, "大盘冲高回落熔断，暂停买入");
+                }
+            }
+            assert_eq!(
+                result
+                    .trades
+                    .iter()
+                    .filter(|t| t.side == "buy" && t.symbol == symbol)
+                    .count(),
+                if halted { 0 } else { 2 },
+            );
+        }
+        assert!(!halted || result.trades.iter().all(|t| t.side == "sell"));
+        for (symbol, reason) in [
+            (HARD, "stop_or_take_profit"),
+            (TRAIL, "trailing_stop"),
+            (TRIM, "partial_take_profit"),
+        ] {
+            assert_eq!(
+                result
+                    .trades
+                    .iter()
+                    .filter(|t| t.side == "sell" && t.symbol == symbol && t.reason == reason)
+                    .count(),
+                2,
+                "{symbol}: {:?}",
+                result.trades,
+            );
+        }
+        assert!(db.reconcile().unwrap().is_empty());
+    }
+}
+
+fn observed_buy_halt(quotes: &[Quote], books: &[super::SlotBook; 2]) -> Option<&'static str> {
+    let index = quotes
+        .iter()
+        .map(|quote| (quote.symbol.as_str(), quote))
+        .collect();
+    super::decision::buy_halt_reason(&index, books)
+}
+
+#[test]
+fn market_surge_fade_halt_uses_exact_thresholds_and_excludes_invalid_quotes() {
+    let books = Slot::ALL.map(|slot| super::SlotBook {
+        slot,
+        cash_cents: 0,
+        positions: vec![],
+    });
+    let reason = |quotes: &[Quote]| observed_buy_halt(quotes, &books);
+    let halted = Some("market_surge_fade_halt");
+    // Exactly 65% fading, exactly 35% up.
+    let boundary = surge_fade_quotes(20, 13, 20);
+    assert_eq!(reason(&boundary), halted);
+    let mut reversed = boundary;
+    reversed.reverse();
+    assert_eq!(reason(&reversed), halted);
+    assert_eq!(reason(&surge_fade_quotes(20, 12, 24)), None); // 60% fading, breadth still weak.
+    assert_eq!(reason(&surge_fade_quotes(9, 9, 20)), None); // Too few +6% highs.
+
+    let mut breadth = surge_fade_quotes(10, 7, 20);
+    for quote in &mut breadth[10..15] {
+        quote.price_cents += 1;
+    }
+    assert_eq!(reason(&breadth), None); // 8 of 20 up.
+    let mut last_fade = surge_fade_quotes(10, 7, 20);
+    last_fade[0].price_cents = 10_388; // Exactly 2% off 10_600.
+    assert_eq!(reason(&last_fade), halted);
+    last_fade[0].price_cents += 1;
+    assert_eq!(reason(&last_fade), None);
+
+    let mut invalid = surge_fade_quotes(10, 7, 23);
+    invalid[19].tradable = Some(false);
+    invalid[20].high_cents = None;
+    invalid[21].price_cents = 0;
+    invalid[22].prev_close_cents = 0;
+    assert_eq!(reason(&invalid), None); // Only 19 valid quotes, not 23.
+}
+
+#[test]
+fn portfolio_stampede_requires_two_priced_positions_and_at_least_half_dropping() {
+    let mut db = store();
+    let held = seed_small_positions(
+        &mut db,
+        ["600000.SH", "600001.SH", "600002.SH"]
+            .map(strong_quote)
+            .to_vec(),
+    )
+    .account
+    .positions;
+    let books = Slot::ALL.map(|slot| super::SlotBook {
+        slot,
+        cash_cents: 0,
+        positions: held
+            .iter()
+            .filter(|p| p.slot == slot && slot == Slot::Steady)
+            .cloned()
+            .collect(),
+    });
+    let halted = Some("portfolio_stampede_halt");
+    let mut quotes = vec![quote("600000.SH", 1_029, 1_050)]; // Exactly -2% today, above cost.
+    assert_eq!(observed_buy_halt(&quotes, &books), None);
+    quotes.push(quote("600001.SH", 1_020, 1_020));
+    assert_eq!(observed_buy_halt(&quotes, &books), halted); // One of two.
+    quotes[0].tradable = Some(false);
+    assert_eq!(
+        observed_buy_halt(&quotes, &books),
+        None,
+        "the -2% price is stale"
+    );
+    quotes[0].tradable = Some(true);
+    quotes.push(quote("600002.SH", 1_020, 1_020));
+    assert_eq!(observed_buy_halt(&quotes, &books), None); // One of three.
+    quotes[2].tradable = Some(false);
+    assert_eq!(
+        observed_buy_halt(&quotes, &books),
+        halted,
+        "ignore a stale flat quote too"
+    );
+    quotes[2].tradable = Some(true);
+    quotes[2].prev_close_cents = 0;
+    assert_eq!(observed_buy_halt(&quotes, &books), halted); // Ignore the invalid mark.
+    quotes[0].price_cents += 1;
+    assert_eq!(observed_buy_halt(&quotes, &books), None); // Less than 2%.
+    quotes[0].price_cents -= 1;
+    quotes.extend(surge_fade_quotes(20, 13, 20));
+    assert_eq!(
+        observed_buy_halt(&quotes, &books),
+        Some("market_surge_fade_halt")
+    );
+}
+
+#[test]
+fn portfolio_stampede_halt_stops_rule_and_ai_add_ons_without_erasing_exits() {
+    const HELD: &str = "600000.SH";
+    const NEW: &str = "600001.SH";
+    const EXIT: &str = "600002.SH";
+
+    for case in ["rule", "ai_conflict", "ai_sell", "below_threshold"] {
+        let mut db = store();
+        seed_small_positions(&mut db, vec![strong_quote(HELD), quote(EXIT, 1_000, 1_000)]);
+        let rule_only = case == "rule";
+        let falling_today = matches!(case, "rule" | "ai_conflict");
+        let halted = case != "below_threshold";
+        let selling = if falling_today {
+            quote(EXIT, 1_000, 1_080) // A low score, but no loss against cost.
+        } else {
+            let price = if halted { 980 } else { 981 };
+            // Flat today; only 980 is down 2% against cost. Keep the wick short
+            // so the existing washout rule does not veto the AI-only sale.
+            let mut item = quote(EXIT, price, price);
+            item.low_cents = Some(price - 4);
+            item
+        };
+        let (top_up, entry) = if rule_only {
+            (strong_quote(HELD), strong_quote(NEW))
+        } else {
+            let mut weak = quote(HELD, 1_017, 1_020);
+            weak.avg_volume = None;
+            (weak, quote(NEW, 1_000, 1_000))
+        };
+        let mut round = request(
+            "stampede",
+            "2026-11-23T10:00:00+08:00",
+            vec![top_up, entry, selling],
+        );
+        if !rule_only {
+            let mut advice = deep_buy_advice(HELD, 1_500);
+            advice
+                .suggestions
+                .extend(deep_buy_advice(NEW, 1_500).suggestions);
+            advice.suggestions.push(AdviceSuggestion {
+                symbol: EXIT.into(),
+                side: if falling_today { "buy" } else { "sell" }.into(),
+                ..Default::default()
+            });
+            round.advice = Some(advice);
+        }
+        let result = db.run_round(&round).unwrap();
+
+        for decision in result.decisions.iter().filter(|row| row.symbol != EXIT) {
+            assert_eq!(
+                decision.side,
+                if halted { "hold" } else { "buy" },
+                "{case}: {decision:?}"
+            );
+            assert_eq!(
+                decision.blocked_reason.as_deref(),
+                halted.then_some("portfolio_stampede_halt")
+            );
+            assert_eq!(decision.note.contains("scale_in"), decision.symbol == HELD);
+            assert_eq!(decision.note.contains("ai_force_buy"), !rule_only);
+            if !rule_only && decision.symbol == HELD {
+                assert!(
+                    decision.score < 0,
+                    "AI is attempting to add to a weak holding"
+                );
+            }
+            if halted {
+                assert_eq!(decision.blocked_label, "持仓普跌防踩踏熔断，暂停买入");
+            }
+        }
+        assert_eq!(
+            result.trades.iter().filter(|t| t.side == "buy").count(),
+            if halted { 0 } else { 4 }
+        );
+        let exit_reason = if falling_today {
+            "score_exit"
+        } else {
+            "ai_force_sell"
+        };
+        assert_eq!(
+            result
+                .trades
+                .iter()
+                .filter(|t| t.side == "sell" && t.symbol == EXIT && t.reason == exit_reason)
+                .count(),
+            2,
+            "{case}: trades={:?}, decisions={:?}",
+            result.trades,
+            result.decisions,
+        );
+        for decision in result.decisions.iter().filter(|row| row.symbol == EXIT) {
+            assert!(decision.blocked_reason.is_none());
+            assert_eq!(decision.reached_threshold, falling_today);
+            if case == "ai_conflict" {
+                assert!(decision.note.contains("ai_buy_ignored_score_exit"));
+            }
+        }
+        assert!(db.reconcile().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn forward_replay_buy_halt_reads_the_execution_snapshot() {
+    let mut db = store();
+    let entry = strong_quote("600000.SH");
+    let prior = request("prior", "2026-11-20T10:00:00+08:00", vec![entry.clone()]);
+    let mut quotes = surge_fade_quotes(10, 7, 19);
+    quotes.push(entry);
+    let current = request("halt", "2026-11-20T10:03:00+08:00", quotes);
+    let outcome = db
+        .run_forward_research_round(&current, Some(&prior), super::ResearchEntryPolicy::Baseline)
+        .unwrap();
+    assert!(outcome.trades.is_empty());
+}
+
+#[test]
+fn simulated_slippage_honors_thresholds_and_order_price_bounds() {
+    use super::store::simulated_fill_price_cents as fill;
+    for (side, price, expected) in [
+        ("buy", 10_399, 10_399),
+        ("buy", 10_400, 10_406),
+        ("buy", 10_699, 10_705),
+        ("buy", 10_700, 10_711),
+        ("sell", 9_601, 9_601),
+        ("sell", 9_600, 9_595),
+        ("sell", 9_301, 9_296),
+        ("sell", 9_300, 9_290),
+    ] {
+        let mut item = quote("600000.SH", price, 10_000);
+        item.limit_up_cents = Some(0);
+        item.limit_down_cents = None;
+        let filled = fill(side, &item);
+        assert_eq!(filled, expected, "{side} at {price}");
+        assert!((price * 98 / 100..=price * 102 / 100).contains(&filled));
+    }
+    let mut buy = quote("600000.SH", 10_400, 10_000);
+    buy.limit_up_cents = Some(10_403);
+    assert_eq!(fill("buy", &buy), 10_403);
+    let mut sell = quote("600000.SH", 9_600, 10_000);
+    sell.limit_down_cents = Some(9_598);
+    assert_eq!(fill("sell", &sell), 9_598);
+
+    let low = quote("600000.SH", 416, 400);
+    assert_eq!(fill("buy", &low), 417);
+    assert!(fill("buy", &low) <= low.price_cents + 10);
+    assert_eq!(fill("sell", &quote("600000.SH", 1, 2)), 1); // No sub-cent execution.
+}
+
+#[test]
+fn simulated_buy_slippage_requires_a_valid_vwap_at_least_two_percent_below_last() {
+    use super::store::simulated_fill_price_cents as fill;
+    let mut item = quote("600000.SH", 10_200, 10_200);
+    item.low_cents = Some(9_990);
+    let volume = item.volume.unwrap();
+    item.amount_cents = Some(10_000 * volume);
+    assert_eq!(fill("buy", &item), 10_206);
+    assert_eq!(fill("sell", &item), 10_200);
+    item.amount_cents = Some(10_000 * volume + volume / 4); // Below 2%, even if rounded to 200 bps.
+    assert_eq!(fill("buy", &item), 10_200);
+    item.amount_cents = Some(10_000 * volume);
+    item.low_cents = Some(10_001); // Implied VWAP outside the traded range.
+    assert_eq!(fill("buy", &item), 10_200);
+}
+
+#[test]
+fn slipped_add_on_and_exit_reconcile_cash_fees_and_average_cost_from_the_fill() {
+    let symbol = "600000.SH";
+    let mut db = IntradayStore::open(":memory:").unwrap();
+    db.create_account(&CreateAccountRequest {
+        initial_cash_cents: 200_000_000,
+        created_at: None,
+    })
+    .unwrap();
+    let seeded = seed_small_positions(&mut db, vec![strong_quote(symbol)]);
+    assert!(seeded.trades.iter().all(|t| t.price_cents == 1_020));
+    let cash = |view: &super::AccountView, slot| {
+        view.slots
+            .iter()
+            .find(|book| book.slot == slot)
+            .unwrap()
+            .cash_cents
+    };
+
+    let hot = breakout_quote(symbol, 700);
+    let added = db
+        .run_round(&request("add", "2026-11-20T10:03:00+08:00", vec![hot]))
+        .unwrap();
+    assert_eq!(added.trades.len(), 2, "{:?}", added.decisions);
+    for fill in &added.trades {
+        let initial = seeded.trades.iter().find(|t| t.slot == fill.slot).unwrap();
+        assert_eq!((fill.side.as_str(), fill.price_cents), ("buy", 1_072));
+        let notional = fill.quantity * 1_072;
+        assert_eq!(fill.fee_cents, super::fee_cents("buy", notional).unwrap());
+        assert_ne!(
+            fill.fee_cents,
+            super::fee_cents("buy", fill.quantity * 1_070).unwrap()
+        );
+        assert_eq!(
+            cash(&added.account, fill.slot),
+            cash(&seeded.account, fill.slot) - notional - fill.fee_cents
+        );
+        let held = added
+            .account
+            .positions
+            .iter()
+            .find(|p| p.slot == fill.slot)
+            .unwrap();
+        assert_eq!(held.quantity, initial.quantity + fill.quantity);
+        assert_eq!(
+            held.avg_cost_cents,
+            (initial.quantity * 1_020 + notional) / held.quantity
+        );
+        assert_eq!(held.last_price_cents, Some(1_070)); // Valuation still uses the quote.
+    }
+    assert!(db.reconcile().unwrap().is_empty());
+
+    let sold = db
+        .run_round(&request(
+            "drop",
+            "2026-11-23T10:00:00+08:00",
+            vec![quote(symbol, 890, 970)],
+        ))
+        .unwrap();
+    assert_eq!(sold.trades.len(), 2);
+    assert!(sold.account.positions.is_empty());
+    for fill in &sold.trades {
+        assert_eq!((fill.side.as_str(), fill.price_cents), ("sell", 889));
+        let notional = fill.quantity * 889;
+        assert_eq!(fill.fee_cents, super::fee_cents("sell", notional).unwrap());
+        assert_ne!(
+            fill.fee_cents,
+            super::fee_cents("sell", fill.quantity * 890).unwrap()
+        );
+        assert_eq!(
+            cash(&sold.account, fill.slot),
+            cash(&added.account, fill.slot) + notional - fill.fee_cents
+        );
+    }
+    assert!(db.reconcile().unwrap().is_empty());
 }
 
 #[test]
@@ -1440,7 +2012,10 @@ fn an_old_quote_snapshot_table_is_migrated_without_inventing_old_names() {
     {
         let old = IntradayStore::open(&path).unwrap();
         old.conn
-            .execute_batch("ALTER TABLE quote_snapshot DROP COLUMN name;")
+            .execute_batch(
+                "DROP INDEX IF EXISTS quote_name_lookup;
+                 ALTER TABLE quote_snapshot DROP COLUMN name;",
+            )
             .unwrap();
     }
     // Reopening the old file adds the column once. `create_account` clears
@@ -1530,6 +2105,64 @@ fn account_positions_carry_latest_price_and_real_market_value() {
         assert_eq!(slot.equity_cents, Some(expected + slot.cash_cents));
     }
     assert!(view.equity_cents.is_some());
+}
+
+#[test]
+fn account_quote_indexes_preserve_marks_and_names_for_read_only_readers() {
+    let path = std::env::temp_dir().join(format!(
+        "intraday-quote-lookups-{}-{}.sqlite3", std::process::id(), line!()));
+    let mut writer = IntradayStore::open(&path).unwrap();
+    writer.create_account(&CreateAccountRequest {
+        initial_cash_cents: CASH,
+        created_at: Some("2026-11-20T09:30:00+08:00".into()),
+    }).unwrap();
+
+    let mut opening = strong_quote("600000.SH");
+    opening.name = Some("浦发银行".into());
+    let mut halted = quote("600000.SH", 1_150, 1_060);
+    halted.tradable = Some(false);
+    for (id, time, quote) in [
+        ("z-open", "2026-11-20T09:31:00+08:00", opening),
+        ("a-mark", "2026-11-20T01:34:00Z", quote("600000.SH", 1_090, 1_060)),
+        ("r-halt", "2026-11-20T09:40:00+08:00", halted),
+    ] {
+        let mut round = request(id, time, vec![quote]);
+        round.fetched_at = None;
+        writer.run_round(&round).unwrap();
+    }
+    // Legacy rows may have a different fetch time or a placeholder name.
+    // The mark still follows the round timestamp; the name has its own fallback.
+    writer.conn.execute_batch(
+        "UPDATE quote_snapshot SET fetched_at='2026-11-20T14:00:00+08:00' WHERE round_id='z-open';
+         UPDATE quote_snapshot SET name=' - ' WHERE round_id='r-halt';
+         DROP INDEX IF EXISTS quote_mark_lookup;
+         DROP INDEX IF EXISTS quote_name_lookup;",
+    ).unwrap();
+    let version: i64 = writer.conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+    drop(writer);
+
+    let reader = IntradayStore::open_read_only(&path).unwrap();
+    let without_indexes = reader.account_view().unwrap();
+    assert_eq!(without_indexes.positions.len(), 2);
+    for position in &without_indexes.positions {
+        assert_eq!(position.last_price_cents, Some(1_090));
+        assert_eq!(position.name.as_deref(), Some("浦发银行"));
+    }
+    drop(reader);
+
+    let migrated = IntradayStore::open(&path).unwrap();
+    let index_count: i64 = migrated.conn.query_row(
+        "SELECT count(*) FROM sqlite_schema WHERE type='index'          AND name IN ('quote_mark_lookup', 'quote_name_lookup')",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(index_count, 2);
+    assert_eq!(migrated.conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), version);
+    drop(migrated);
+
+    let reader = IntradayStore::open_read_only(&path).unwrap();
+    assert_eq!(reader.account_view().unwrap(), without_indexes);
+    drop(reader);
+    std::fs::remove_file(&path).unwrap();
 }
 
 /// A symbol with no price in the newest round (halt / missing quote) keeps its
@@ -1934,6 +2567,70 @@ fn ai_observations_and_symbol_archive_read_back_persisted_facts() {
     let empty = store.symbol_archive("000000.XX", 10).unwrap();
     assert_eq!(empty.trade_count, 0);
     assert_eq!(empty.events.len(), 0);
+    assert_eq!(empty.total_pnl_cents, None);
+}
+
+#[test]
+fn symbol_archive_total_pnl_marks_open_holdings_across_slots() {
+    let db = store();
+    db.conn
+        .execute_batch(
+            "INSERT INTO trade(round_id, slot, symbol, side, quantity, price_cents, fee_cents,
+                 reason, created_at)
+             VALUES ('buy', 'steady', '600000.SH', 'buy', 100, 1000, 500, '', '2026-11-20'),
+                    ('buy', 'aggressive', '600000.SH', 'buy', 200, 1050, 600, '', '2026-11-20');
+             INSERT INTO position(slot, symbol, quantity, sellable_quantity, avg_cost_cents, updated_at)
+             VALUES ('steady', '600000.SH', 100, 0, 1000, '2026-11-20'),
+                    ('aggressive', '600000.SH', 200, 0, 1050, '2026-11-20');",
+        )
+        .unwrap();
+
+    // Without a mark, use the holdings' cost and reflect only the buy fees.
+    let unmarked = db.symbol_archive("600000.SH", 10).unwrap();
+    assert_eq!(unmarked.total_pnl_cents, Some(-1_100));
+
+    db.conn
+        .execute_batch(
+            "INSERT INTO quote_snapshot(round_id, symbol, price_cents, prev_close_cents,
+                 quote_time, fetched_at)
+             VALUES ('older', '600000.SH', 1100, 1000, '2026-11-20', '2026-11-20'),
+                    ('mark', '600000.SH', 1200, 1100, '2026-11-20', '2026-11-20'),
+                    ('invalid', '600000.SH', 0, 1100, '2026-11-20', '2026-11-20'),
+                    ('other', '000001.SZ', 1300, 1200, '2026-11-20', '2026-11-20');",
+        )
+        .unwrap();
+
+    let marked = db.symbol_archive("600000.SH", 10).unwrap();
+    assert_eq!(
+        marked.total_pnl_cents,
+        Some(300 * 1_200 - 100 * 1_000 - 200 * 1_050 - 1_100)
+    );
+}
+
+#[test]
+fn symbol_archive_total_pnl_includes_closed_trades_beyond_display_limit() {
+    let db = store();
+    let mut trade = db
+        .conn
+        .prepare(
+            "INSERT INTO trade(round_id, slot, symbol, side, quantity, price_cents, fee_cents,
+                 reason, created_at)
+             VALUES (?, 'steady', '600000.SH', ?, 100, ?, ?, '', '2026-11-20')",
+        )
+        .unwrap();
+    for cycle in 0..=100 {
+        // Only the oldest round trip has a gain before fees.
+        let sell_price = if cycle == 0 { 1_200 } else { 1_000 };
+        for (side, price, fee) in [("buy", 1_000, 500), ("sell", sell_price, 600)] {
+            trade
+                .execute(rusqlite::params![format!("{side}-{cycle}"), side, price, fee])
+                .unwrap();
+        }
+    }
+
+    let archive = db.symbol_archive("600000.SH", 10).unwrap();
+    assert_eq!(archive.events.len(), 200);
+    assert_eq!(archive.total_pnl_cents, Some(20_000 - 101 * 1_100));
 }
 
 /// The evolution history endpoint reads back what evolve persisted, in
@@ -1983,11 +2680,15 @@ fn audit_archives_are_pruned_per_day_while_the_ledger_survives() {
     let mut store = store();
     // Day 1 and day 2 of real rounds; the rollover writes one trading_day row.
     store
-        .run_round(&request(
-            "r-prune-day1",
-            "2026-11-19T09:31:00+08:00",
-            vec![strong_quote("600000.SH")],
-        ))
+        .run_round(&RunRoundRequest {
+            // Compare the old seeded mark against a real RFC3339 timestamp.
+            fetched_at: None,
+            ..request(
+                "r-prune-day1",
+                "2026-11-19T09:31:00+08:00",
+                vec![strong_quote("600000.SH")],
+            )
+        })
         .unwrap();
     store
         .run_round(&request(
@@ -2087,6 +2788,73 @@ fn audit_archives_are_pruned_per_day_while_the_ledger_survives() {
         .unwrap();
     assert_eq!(rounds_after, before_rounds + 2, "rounds are never pruned");
     assert!(trades_after >= before_trades, "fills are never pruned");
+}
+
+#[test]
+fn archive_pruning_keeps_only_the_last_valid_mark_for_a_suspended_holding() {
+    const HELD: &str = "600000.SH";
+    const UNHELD: &str = "000001.SZ";
+    let mut db = store();
+    let first_day = chrono::NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
+    let opened = db
+        .run_round(&RunRoundRequest {
+            fetched_at: None,
+            ..request(
+                "z-open",
+                &format!("{first_day}T10:00:00+08:00"),
+                vec![strong_quote(HELD), quote(UNHELD, 1_000, 1_000)],
+            )
+        })
+        .unwrap();
+    assert_eq!(opened.account.positions.len(), 2);
+    assert!(opened.account.positions.iter().all(|p| p.symbol == HELD));
+    // Later in time despite the UTC spelling and lexically earlier round ID.
+    db.run_round(&RunRoundRequest {
+        fetched_at: None,
+        ..request(
+            "a-last-valid",
+            &format!("{first_day}T02:03:00Z"),
+            vec![quote(HELD, 1_025, 1_020)],
+        )
+    })
+    .unwrap();
+
+    // Newer snapshots for the holding have no live price, even when the source
+    // carries a stale positive number. Roll through and past the audit horizon.
+    let mut suspended = quote(HELD, 1_050, 1_025);
+    suspended.tradable = Some(false);
+    for offset in 0..=super::store::AUDIT_RETENTION_DAYS + 2 {
+        let day = first_day + chrono::Days::new(offset as u64);
+        let outcome = db
+            .run_round(&request(
+                &format!("suspended-{offset}"),
+                &format!("{day}T10:06:00+08:00"),
+                vec![suspended.clone(), quote(UNHELD, 1_000, 1_000)],
+            ))
+            .unwrap_or_else(|error| panic!("suspended round {day} failed: {error}"));
+        assert!(outcome.trades.is_empty());
+        assert_eq!(outcome.account.positions.len(), 2);
+        for position in outcome.account.positions {
+            assert_eq!(position.last_price_cents, Some(1_025));
+            assert_eq!(position.market_value_cents, Some(position.quantity * 1_025));
+        }
+    }
+
+    let old_quotes: Vec<(String, String, i64)> = db
+        .conn
+        .prepare(
+            "SELECT round_id, symbol, price_cents FROM quote_snapshot
+             WHERE substr(quote_time, 1, 10) = ?",
+        )
+        .unwrap()
+        .query_map([first_day.to_string()], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(old_quotes, vec![("a-last-valid".into(), HELD.into(), 1_025)]);
+    assert!(db.reconcile().unwrap().is_empty());
 }
 
 // ---- factor scale (all factors in real basis points) ---------------------
@@ -2398,6 +3166,8 @@ fn latest_main_force_summary_counts_symbols_and_annotates_each_holding() {
     add_hold(latest, "aggressive", "600000.SH", json!({
         "main_force_state": "markup", "vwap_distance_bps": 95, "pulse_volume_ratio_bps": 16000
     }));
+    // A steady watch may omit its factors even when aggressive has a real signal.
+    add_hold(latest, "steady", "000001.SZ", json!({}));
     add_hold(latest, "aggressive", "000001.SZ", json!({"main_force_state": "markup"}));
     add_hold(latest, "steady", "000002.SZ", json!({"main_force_state": "washout"}));
     add_hold(latest, "steady", "000003.SZ", json!({}));
@@ -3209,6 +3979,24 @@ fn a_price_near_the_limit_up_is_blocked_even_with_a_small_day_gain() {
     );
 }
 
+#[test]
+fn a_price_near_limit_down_does_not_trigger_the_limit_up_chase_gate() {
+    let mut db = store();
+    let symbol = "600000.SH";
+    // ¥9.45 is 4.5% from the floor but 15.5% from the ceiling, on a ¥10 base.
+    let mut round = request(
+        "near-floor",
+        "2026-11-23T10:30:00+08:00",
+        vec![breakout_quote(symbol, -550)],
+    );
+    // Force a buy signal so the test reaches the gate despite negative momentum.
+    round.advice = Some(deep_buy_advice(symbol, 750));
+    let outcome = db.run_round(&round).unwrap();
+    assert_eq!(chase_reasons(&outcome), vec![None, None]);
+    assert!(!outcome.trades.is_empty());
+    assert!(outcome.trades.iter().all(|trade| trade.side == "buy"));
+}
+
 /// The gates apply to opening a seat only. A held name that still clears the
 /// entry bar is a top-up, and exiting a holding must never be blocked by them.
 #[test]
@@ -3277,6 +4065,51 @@ fn a_trailing_stop_exits_after_the_peak_give_back() {
         "expected a trailing_stop sell, got {:?}",
         outcome.trades.iter().map(|t| (t.side.clone(), t.reason.clone())).collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn sealed_limit_up_skips_hard_take_profit_but_never_stop_loss() {
+    const HELD: &str = "600000.SH";
+    for (case, price, prev, one_price, hard_exit) in [
+        ("sealed", 3_762, 3_420, true, false),
+        ("back_at_ceiling", 3_762, 3_420, false, false),
+        ("below_ceiling", 3_762, 3_500, false, true),
+        ("sealed_at_a_loss", 2_640, 2_400, true, true),
+    ] {
+        let mut db = store();
+        // A single lot cannot be trimmed by the independent partial-profit rule.
+        let seed = seed_small_positions(&mut db, vec![quote(HELD, 3_060, 3_000)]);
+        assert!(seed.trades.iter().all(|trade| trade.quantity == 100));
+        let mut q = quote(HELD, price, prev);
+        if one_price {
+            q.open_cents = Some(price);
+            q.low_cents = Some(price);
+        }
+        q.high_cents = Some(price);
+        let result = db
+            .run_round(&request(case, "2026-11-23T10:30:00+08:00", vec![q]))
+            .unwrap();
+        for slot in Slot::ALL {
+            let sale = result
+                .trades
+                .iter()
+                .find(|t| t.slot == slot && t.side == "sell");
+            assert_eq!(
+                sale.map(|t| t.reason.as_str()),
+                hard_exit.then_some("stop_or_take_profit"),
+                "{case} {slot:?}"
+            );
+            assert_eq!(
+                result
+                    .account
+                    .positions
+                    .iter()
+                    .any(|p| p.slot == slot && p.symbol == HELD),
+                !hard_exit,
+                "{case} {slot:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -3425,6 +4258,109 @@ fn steady_exit_confirmation_keeps_protective_exits_immediate_and_t_plus_one_inta
         let outcome = db.run_round(&next).unwrap();
         let fill = outcome.trades.iter().find(|t| t.slot == Slot::Steady).unwrap();
         assert_eq!((fill.side.as_str(), fill.reason.as_str()), ("sell", reason));
+    }
+}
+
+#[test]
+fn aggressive_rotation_protects_sellable_winners_with_non_negative_rule_scores() {
+    let holdings = [
+        "600000.SH",
+        "600001.SH",
+        "600002.SH",
+        "600003.SH",
+        "600004.SH",
+    ];
+    let challenger = "600005.SH";
+    let slot = Slot::Aggressive;
+    for full_market in [false, true] {
+        let mut db = store();
+        seed_small_positions(&mut db, holdings.map(strong_quote).to_vec());
+        for (id, stamp, losing_victim) in [
+            ("winners", "2026-11-23T09:30:00+08:00", false),
+            ("losing-victim", "2026-11-23T09:33:00+08:00", true),
+        ] {
+            let mut quotes: Vec<_> = holdings
+                .iter()
+                .map(|symbol| {
+                    // The seed fills at 1_020. A neutral snapshot is healthy but
+                    // still far below the challenger's score.
+                    let price = if losing_victim && *symbol == holdings[0] {
+                        1_019
+                    } else {
+                        1_021
+                    };
+                    let q = quote(symbol, price, price);
+                    let score = super::evaluate_quote(Some(&q), slot, None, symbol).score;
+                    assert!(score >= 0);
+                    q
+                })
+                .collect();
+            quotes.push(strong_quote(challenger));
+            if full_market {
+                quotes = full_market_quotes(quotes);
+            }
+            let result = db.run_round(&request(id, stamp, quotes)).unwrap();
+            let decision = result
+                .decisions
+                .iter()
+                .find(|d| d.slot == slot && d.symbol == challenger)
+                .unwrap();
+            let sales: Vec<_> = result
+                .trades
+                .iter()
+                .filter(|trade| trade.slot == slot && trade.side == "sell")
+                .map(|trade| (trade.symbol.as_str(), trade.reason.as_str()))
+                .collect();
+            if losing_victim {
+                // A valid one-for-one rotation at five seats still works
+                // during the opening reserve window.
+                assert_eq!(decision.blocked_reason, None);
+                assert_eq!(sales, vec![(holdings[0], "rotation")]);
+                assert!(
+                    result
+                        .trades
+                        .iter()
+                        .any(|t| { t.slot == slot && t.symbol == challenger && t.side == "buy" })
+                );
+            } else {
+                assert_eq!(
+                    decision.blocked_reason.as_deref(),
+                    Some("rotation_winner_protected")
+                );
+                assert!(sales.is_empty());
+                let positions: Vec<_> = result
+                    .account
+                    .positions
+                    .iter()
+                    .filter(|p| p.slot == slot)
+                    .collect();
+                assert_eq!(positions.len(), holdings.len());
+                assert!(positions.iter().all(|p| {
+                    holdings.contains(&p.symbol.as_str()) && p.sellable_quantity == p.quantity
+                }));
+            }
+            assert!(db.reconcile().unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn entry_and_rotation_blocks_have_chinese_labels() {
+    for (reason, label) in [
+        (
+            "entry_pacing_limit",
+            "本轮开仓节奏限制（每槽每轮最多新开 1 只）",
+        ),
+        (
+            "open_session_reserve",
+            "早盘预留槽位保护（开盘前 15 分钟保留 2 个机动槽位）",
+        ),
+        (
+            "rotation_winner_protected",
+            "盈利趋势持仓护持（禁止轮动换出）",
+        ),
+    ] {
+        assert_eq!(super::labels::blocked_label(Some(reason)), label);
     }
 }
 
@@ -3633,6 +4569,88 @@ fn the_trailing_stop_never_fires_below_the_activation_gain() {
     }
 }
 
+
+#[test]
+fn ignored_ai_suggestions_do_not_change_the_score_or_weight() {
+    let symbol = "600000.SH";
+    let quote = quote(symbol, 1_010, 1_000);
+    let advice_with_side = |side: &str| {
+        apply_ai_advice(
+            "ignore-side",
+            Some(Advice {
+                confidence: Some(100),
+                suggestions: vec![AdviceSuggestion {
+                    symbol: symbol.into(),
+                    side: side.into(),
+                    score_delta: Some(20),
+                    weight_bps: Some(500),
+                    target_weight_bps: Some(2_500),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+    };
+    let score = |advice: Option<&super::AiApplication>| {
+        super::evaluate_quote(Some(&quote), Slot::Steady, advice, symbol).score
+    };
+    for side in ["unrecognized", "ignore"] {
+        let ignored = advice_with_side(side);
+        assert!(ignored.ai_ok());
+        assert_eq!(score(Some(&ignored)), score(None));
+        let item = &ignored.suggestions[0];
+        assert_eq!(item.side, "ignore");
+        assert_eq!(item.score_delta, 0);
+        assert_eq!(item.weight_bps, 0);
+        assert_eq!(item.target_weight_bps, None);
+    }
+    let hold = advice_with_side("hold");
+    assert_eq!(score(Some(&hold)), score(None) + 20);
+}
+
+#[test]
+fn a_schema_v1_read_only_account_view_and_reconcile_work_without_peak_price() {
+    let path = std::env::temp_dir().join(format!(
+        "intraday-schema-v1-{}-{}.sqlite3",
+        std::process::id(),
+        line!()
+    ));
+    {
+        let mut writer = IntradayStore::open(&path).unwrap();
+        writer
+            .create_account(&CreateAccountRequest {
+                initial_cash_cents: CASH,
+                created_at: Some("2026-11-20T09:30:00+08:00".into()),
+            })
+            .unwrap();
+        assert!(!buy(&mut writer, "v1-buy", "2026-11-20", "600000.SH").is_empty());
+        // Recreate the v1 position shape on this fixture, retaining a real ledger.
+        writer
+            .conn
+            .execute_batch(
+                "ALTER TABLE position DROP COLUMN peak_price_cents;
+                 UPDATE intraday_schema SET version=1;
+                 PRAGMA user_version=1;",
+            )
+            .unwrap();
+    }
+
+    let reader = IntradayStore::open_read_only(&path).unwrap();
+    let view = reader.account_view().unwrap();
+    assert_eq!(view.positions.len(), 2);
+    for position in view.positions {
+        assert_eq!(position.peak_price_cents, None);
+        assert_eq!(position.last_price_cents, Some(1_020));
+    }
+    assert!(reader.reconcile().unwrap().is_empty());
+    let version: i64 = reader
+        .conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 1);
+    drop(reader);
+    std::fs::remove_file(path).unwrap();
+}
 
 /// The 2026-12-01 deploy broke on exactly this: the schema-2 reader refused
 /// the schema-1 live database and the kernel crash-looped until rollback. A

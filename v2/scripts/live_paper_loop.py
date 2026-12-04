@@ -46,6 +46,9 @@ from live_ai import (
 
 DEFAULT_API = "http://127.0.0.1:8765"
 DEFAULT_INTERVAL = 180
+STARTUP_MIN_ROUND_WINDOW_SECS = 60
+FULL_ADVICE_MAX_AGE = timedelta(minutes=15)
+FULL_ADVICE_MAX_ROUND_GAP = 5
 PULSE_VOLUME_WINDOW = 5
 DEFAULT_CLOSE = "15:00"
 DEFAULT_TIMEZONE = "Asia/Shanghai"
@@ -300,7 +303,7 @@ def require_fresh_quote(snapshot: Mapping[str, Any], *,
     fetched = feed.source_datetime(snapshot.get("fetched_at"))
     observed = feed.source_datetime(snapshot.get("quote_time"))
     estimated = bool(snapshot.get("quote_time_estimated"))
-    reference = (now or fetched or datetime.now(tz=timezone.utc)).astimezone(feed.SHANGHAI)
+    reference = (fetched or now or datetime.now(tz=timezone.utc)).astimezone(feed.SHANGHAI)
     if elapsed is not None and elapsed > MAX_QUOTE_AGE:
         raise StaleQuote(
             f"quote_stale: held for {elapsed.total_seconds():.0f}s before posting")
@@ -422,6 +425,7 @@ class CachedAdvice:
     round_number: int
     holding_prices: dict[str, int | None]
     equity: int | None
+    requested_at: datetime
 
 
 class RoundState:
@@ -435,6 +439,9 @@ class RoundState:
         self.last_equity: int | None = None
         self.last_round_trades = 0
         self.ai_cache: CachedAdvice | None = None
+        self.full_ai_cache: CachedAdvice | None = None
+        self.last_guardrail_day: str | None = None
+        self.last_guardrail_advice: dict[str, Any] | None = None
         self.previous_volumes: dict[str, int] = {}
         self.pulse_deltas: dict[str, deque[int]] = {}
         self.pulse_slot: int | None = None
@@ -449,9 +456,18 @@ class RoundState:
             self.last_equity = None
             self.last_round_trades = 0
             self.ai_cache = None
+            self.full_ai_cache = None
             self.previous_volumes.clear()
             self.pulse_deltas.clear()
             self.pulse_slot = None
+
+    def fresh_full_advice(self, now: datetime) -> CachedAdvice | None:
+        full = self.full_ai_cache
+        if (full is not None
+                and timedelta(0) <= now - full.requested_at < FULL_ADVICE_MAX_AGE
+                and len(self.round_ids) + 1 - full.round_number < FULL_ADVICE_MAX_ROUND_GAP):
+            return full
+        return None
 
     def ai_refresh_trigger(self, cadence: int, now: datetime,
                            holding_prices: dict[str, int | None],
@@ -473,6 +489,8 @@ class RoundState:
             return "price_move"
         if moved_by_bps(equity, cached.equity, 80):
             return "equity_move"
+        if self.fresh_full_advice(now) is None:
+            return "cadence"
         return None
 
     def record(self, round_id: str, response: Any) -> None:
@@ -583,6 +601,58 @@ def settings_direct_retryable(reason: str) -> bool:
                     "ai_http_error: io:", "connection reset", "connection refused"))
 
 
+def settings_transient_drop(reason: str) -> bool:
+    """True when the upstream gateway dropped the socket mid-response.
+
+    Unlike a timeout (provider still working) or connection refused (host down),
+    a fast peer disconnect usually reflects a stale keep-alive or transient
+    proxy reset and is worth one quick retry inside the same deadline.
+    """
+    text = reason.casefold()
+    return any(marker in text for marker in (
+        "peer disconnected", "unexpected eof", "broken pipe",
+        "connection reset by peer"))
+
+
+def _advice_blocked_symbols(advice: Mapping[str, Any]) -> list[str]:
+    # Settings advice is flat; the direct fallback wraps the model's JSON.
+    symbols = advice.get("blocked_symbols")
+    raw = advice.get("raw_advice")
+    if not symbols and isinstance(raw, Mapping):
+        symbols = raw.get("blocked_symbols")
+    return [s.strip() for s in symbols if isinstance(s, str) and s.strip()] \
+        if isinstance(symbols, list) else []
+
+
+def merge_fast_advice(full: Mapping[str, Any], fast: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep only the fast track's new judgment, plus both tracks' blocks."""
+    # Full blocks come first: the kernel applies its own list cap in order.
+    symbols = _advice_blocked_symbols(full) + _advice_blocked_symbols(fast)
+    return {**fast, "blocked_symbols": list(dict.fromkeys(symbols))}
+
+
+def guardrail_fallback_advice(prior: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip actionable suggestions from prior same-day advice, keeping only
+    defensive guardrails (blocked_symbols + tightened entry_delta/weight_tilt)
+    so a transient AI failure cannot bypass AI blocks with unguarded buys."""
+    def _int_or(val: Any, default: int) -> int:
+        return val if type(val) is int else default
+
+    out: dict[str, Any] = {
+        "model": prior.get("model") if isinstance(prior.get("model"), str) else "cached_guardrail",
+        "confidence": max(50, min(100, _int_or(prior.get("confidence"), 60))),
+        "bias": min(0, _int_or(prior.get("bias"), 0)),
+        "entry_delta": min(15, max(10, _int_or(prior.get("entry_delta"), 10))),
+        "weight_tilt_bps": max(-1000, min(-300, _int_or(prior.get("weight_tilt_bps"), -300))),
+        "blocked_symbols": _advice_blocked_symbols(prior),
+        "suggestions": [],
+        "reason": "AI refresh failed transiently; preserving prior blocked_symbols and tightened entry guardrail with no new suggestions.",
+    }
+    if isinstance(prior.get("mode"), str) and prior["mode"]:
+        out["mode"] = prior["mode"]
+    return out
+
+
 def run_round(*, config: "Config", kernel: Kernel, log: Log,
               state: RoundState, snapshot: Mapping[str, Any] | None = None) -> bool:
     """Execute one scheduled round. Returns whether a round was POSTed."""
@@ -646,14 +716,18 @@ def run_round(*, config: "Config", kernel: Kernel, log: Log,
     prep_ms = None
     ai_ms = 0
     ai_source = "disabled" if not config.ai_on else "none"
+    ai_track = None
     ai_reused = False
     ai_trigger = None
+    ai_checked_at = None
     ai_attempts = 0
     fallback_budget_ms = None
     fallback_budget_exhausted = False
     completion_tokens = None
     reasoning_tokens = None
     holding_prices, marked_equity = {}, None
+    prev_cache: CachedAdvice | None = None
+    fast_base: CachedAdvice | None = None
     if config.ai_on:
         account = None
         try:
@@ -668,26 +742,43 @@ def run_round(*, config: "Config", kernel: Kernel, log: Log,
                 return False
         if config.ai_cadence > 1:
             holding_prices, marked_equity = advice_market_state(account, quotes)
+            ai_checked_at = local_now(config.clock, feed.SHANGHAI)
             ai_trigger = state.ai_refresh_trigger(
-                config.ai_cadence, local_now(config.clock, feed.SHANGHAI),
-                holding_prices, marked_equity)
+                config.ai_cadence, ai_checked_at, holding_prices, marked_equity)
             if ai_trigger is None and state.ai_cache is not None:
-                advice = state.ai_cache.advice
-                ai_source, ai_reused = "cached", True
+                try:
+                    settings = kernel.get("/v2/settings", timeout=2)
+                except Exception:  # noqa: BLE001 - only an explicit disable invalidates the cache
+                    settings = None
+                if isinstance(settings, dict) and settings.get("ai_enabled") is False:
+                    state.ai_cache = None
+                    state.full_ai_cache = None
+                    state.last_guardrail_advice = None
+                    ai_source = "disabled"
+                else:
+                    advice = state.ai_cache.advice
+                    ai_source, ai_reused = "cached", True
+                    ai_track = "cached"
             else:
+                if ai_trigger == "price_move":
+                    fast_base = state.fresh_full_advice(ai_checked_at)
+                if state.ai_cache is not None and state.day == day:
+                    prev_cache = state.ai_cache
                 # A failed refresh must not make pre-event advice usable again.
                 state.ai_cache = None
             mark("cadence")
         else:
             ai_trigger = "cadence" if state.round_ids else "initial"
 
-    if config.ai_on and not ai_reused:
+    if config.ai_on and not ai_reused and ai_source != "disabled":
+        ai_track = "fast" if fast_base is not None else "full"
         trades = None
         try:
             trades = kernel.get("/v2/live/trades")
         except Exception as error:  # noqa: BLE001 - digest state is optional
             log.emit("trades_read_failed", reason=str(error))
-        digest = market_digest(snapshot, account=account, trades=trades)
+        digest = market_digest(snapshot, account=account, trades=trades,
+                               compact=ai_track == "fast")
         mark("digest")
         # The observer is otherwise stateless: it cannot see that its own blocks
         # in this regime gave up real gains. Load the measured record once per
@@ -712,6 +803,7 @@ def run_round(*, config: "Config", kernel: Kernel, log: Log,
         if config.resident_memory:
             digest = attach_resident_memory(digest, config.resident_memory)
         settings_used = False
+        settings_disabled = False
         direct_ok = False
         ai_started = time.monotonic()
         prep_ms = max(0, round((ai_started - round_started) * 1_000))
@@ -723,65 +815,77 @@ def run_round(*, config: "Config", kernel: Kernel, log: Log,
             # and the call hangs far past any per-op timer. Give the whole
             # request a wall-clock deadline so one dead endpoint cannot cost
             # the session its rounds.
-            answered, settings_resp, settings_error = _with_deadline_result(
-                # The kernel's advice call blocks on the provider for 45-60s on
-                # a reasoning answer, so the socket has to outlive that. With
-                # the 30s default every real answer was cut off and mislabelled
-                # as a deadline.
-                lambda: kernel.post("/v2/settings/ai-advice", digest,
-                                    timeout=AI_DEADLINE_SECS + 5),
-                seconds=AI_DEADLINE_SECS, label="ai")
-            if answered and isinstance(settings_resp, dict) and (settings_resp.get("ok") or settings_resp.get("disabled")):
-                advice = settings_resp.get("advice")
-                settings_used = True
-                usage = settings_resp.get("usage") or {}
-                usage = usage if isinstance(usage, Mapping) else {}
-                reported = usage.get("attempts")
-                disabled = bool(settings_resp.get("disabled"))
-                if disabled:
-                    ai_attempts = 0
-                elif type(reported) is int and reported > 0:
-                    ai_attempts = reported
-                else:
-                    ai_attempts = 1
-                ai_source = "disabled" if disabled else "settings"
-                completion_tokens = usage.get("completion_tokens")
-                reasoning_tokens = usage.get("reasoning_tokens")
-                prompt_tokens = usage.get("prompt_tokens")
-                total_tokens = usage.get("total_tokens")
-                if (completion_tokens is None
-                        and type(prompt_tokens) is int and type(total_tokens) is int):
-                    completion_tokens = max(0, total_tokens - prompt_tokens)
-                # The kernel owns this call, so only it can report what the
-                # provider billed. Without this the round logged no usage at all
-                # and prompt-cache behaviour was invisible.
-                log.emit("ai_usage", round_id=round_id,
-                         attempt=ai_attempts, attempts=ai_attempts,
-                         ai_source=ai_source, model=config.llm_model,
-                         status="disabled" if disabled else "completed",
-                         prompt_tokens=usage.get("prompt_tokens"),
-                         cached_prompt_tokens=usage.get("cached_prompt_tokens"),
-                         total_tokens=usage.get("total_tokens"),
-                         completion_tokens=completion_tokens,
-                         reasoning_tokens=reasoning_tokens)
-            elif answered:
-                # The kernel answered and refused. Say why instead of leaving
-                # the round with a bare advice=false, then fall back as before.
-                reason = settings_resp.get("error") if isinstance(settings_resp, dict) else "no_response"
-                log.emit("ai_settings_failed", round_id=round_id, error=str(reason))
-                direct_ok = settings_direct_retryable(str(reason))
-            elif settings_error is not None:
-                # It answered with an HTTP error: still a response, so the
-                # endpoint is reachable but unusable.
-                log.emit("ai_settings_failed", round_id=round_id,
-                         error=f"{type(settings_error).__name__}: {settings_error}")
-                direct_ok = settings_direct_retryable(
-                    f"{type(settings_error).__name__}: {settings_error}")
-            else:
+            for settings_try in (1, 2):
+                remaining_budget = max(0.0, AI_DEADLINE_SECS - (time.monotonic() - ai_started))
+                answered, settings_resp, settings_error = _with_deadline_result(
+                    # The kernel's advice call blocks on the provider for 45-60s on
+                    # a reasoning answer, so the socket has to outlive that. With
+                    # the 30s default every real answer was cut off and mislabelled
+                    # as a deadline.
+                    lambda rb=remaining_budget: kernel.post(
+                        "/v2/settings/ai-advice", digest, timeout=rb + 5),
+                    seconds=remaining_budget, label="ai")
+                if answered and isinstance(settings_resp, dict) and (settings_resp.get("ok") or settings_resp.get("disabled")):
+                    advice = settings_resp.get("advice")
+                    settings_used = True
+                    usage = settings_resp.get("usage") or {}
+                    usage = usage if isinstance(usage, Mapping) else {}
+                    reported = usage.get("attempts")
+                    disabled = bool(settings_resp.get("disabled"))
+                    settings_disabled = disabled
+                    if disabled:
+                        ai_attempts = 0
+                    elif type(reported) is int and reported > 0:
+                        ai_attempts = reported + (settings_try - 1)
+                    else:
+                        ai_attempts = settings_try
+                    ai_source = "disabled" if disabled else "settings"
+                    completion_tokens = usage.get("completion_tokens")
+                    reasoning_tokens = usage.get("reasoning_tokens")
+                    prompt_tokens = usage.get("prompt_tokens")
+                    total_tokens = usage.get("total_tokens")
+                    if (completion_tokens is None
+                            and type(prompt_tokens) is int and type(total_tokens) is int):
+                        completion_tokens = max(0, total_tokens - prompt_tokens)
+                    # The kernel owns this call, so only it can report what the
+                    # provider billed. Without this the round logged no usage at all
+                    # and prompt-cache behaviour was invisible.
+                    log.emit("ai_usage", round_id=round_id,
+                             attempt=ai_attempts, attempts=ai_attempts,
+                             ai_source=ai_source, model=config.llm_model,
+                             status="disabled" if disabled else "completed",
+                             prompt_tokens=usage.get("prompt_tokens"),
+                             cached_prompt_tokens=usage.get("cached_prompt_tokens"),
+                             total_tokens=usage.get("total_tokens"),
+                             completion_tokens=completion_tokens,
+                             reasoning_tokens=reasoning_tokens)
+                    break
+                if answered:
+                    # The kernel answered and refused. Say why instead of leaving
+                    # the round with a bare advice=false, then fall back as before.
+                    reason = settings_resp.get("error") if isinstance(settings_resp, dict) else "no_response"
+                    if (settings_try == 1
+                            and settings_transient_drop(str(reason))
+                            and (AI_DEADLINE_SECS - (time.monotonic() - ai_started)) >= 60.0):
+                        log.emit("ai_settings_retry", round_id=round_id,
+                                 reason=str(reason), attempt=settings_try)
+                        continue
+                    log.emit("ai_settings_failed", round_id=round_id, error=str(reason))
+                    direct_ok = settings_direct_retryable(str(reason))
+                    break
+                if settings_error is not None:
+                    # It answered with an HTTP error: still a response, so the
+                    # endpoint is reachable but unusable.
+                    log.emit("ai_settings_failed", round_id=round_id,
+                             error=f"{type(settings_error).__name__}: {settings_error}")
+                    direct_ok = settings_direct_retryable(
+                        f"{type(settings_error).__name__}: {settings_error}")
+                    break
                 # Deadline hit. The kernel's own request may still be running,
                 # so a second 166k-token call would bill the prompt twice.
                 log.emit("ai_settings_failed", round_id=round_id,
                          error="settings_deadline_exceeded")
+                break
         except Exception as error:  # noqa: BLE001 - report, then decide on fallback
             log.emit("ai_settings_failed", round_id=round_id,
                      error=f"{type(error).__name__}: {error}")
@@ -819,6 +923,21 @@ def run_round(*, config: "Config", kernel: Kernel, log: Log,
                                                 fallback_budget_ms)
                 fallback_budget_exhausted = bool(
                     direct.get("fallback_budget_exhausted"))
+        if fast_base is not None and isinstance(advice, Mapping):
+            advice = merge_fast_advice(fast_base.advice, advice)
+        if advice is None and not settings_disabled:
+            # Keep the guardrail even after clearing the cadence cache so
+            # repeated failures cannot bypass it or delay the next refresh.
+            fallback_source = prev_cache.advice if prev_cache is not None else (
+                state.last_guardrail_advice if state.last_guardrail_day == day else None)
+            if fallback_source is not None:
+                advice = guardrail_fallback_advice(fallback_source)
+                ai_source = ai_track = "cached_guardrail"
+                ai_reused = True
+                log.emit("ai_guardrail_fallback", round_id=round_id,
+                         ai_trigger=ai_trigger,
+                         blocked_count=len(advice["blocked_symbols"]),
+                         entry_delta=advice["entry_delta"])
 
     if config.ai_on and ai_started is not None:
         ai_ms = max(0, round((time.monotonic() - ai_started) * 1_000))
@@ -830,6 +949,7 @@ def run_round(*, config: "Config", kernel: Kernel, log: Log,
         "prep_stage_ms": stage_ms or None,
         "ai_ms": ai_ms,
         "ai_source": ai_source,
+        "ai_track": ai_track,
         "ai_reused": ai_reused,
         "ai_trigger": ai_trigger,
         "attempts": ai_attempts,
@@ -843,7 +963,8 @@ def run_round(*, config: "Config", kernel: Kernel, log: Log,
     if config.ai_on:
         try:
             require_fresh_quote(
-                snapshot, elapsed=timedelta(seconds=time.monotonic() - held_since))
+                snapshot, now=local_now(config.clock, feed.SHANGHAI),
+                elapsed=timedelta(seconds=time.monotonic() - held_since))
         except StaleQuote as error:
             log.emit("round_skipped", round_id=round_id, reason=str(error),
                      quote_time=snapshot.get("quote_time"), **ai_observation)
@@ -870,22 +991,36 @@ def run_round(*, config: "Config", kernel: Kernel, log: Log,
         if key != "attempts"
     }
     request_bytes = len(json_payload_bytes(payload))
-    while post_attempts < ROUND_POST_ATTEMPTS:
+    post_limit = ROUND_POST_ATTEMPTS
+    while post_attempts < post_limit:
         post_attempts += 1
         try:
             response = kernel.post(ROUND_SUMMARY_PATH, payload)
             break
         except Exception as error:  # noqa: BLE001 - transport reports and continues
-            if (post_attempts < ROUND_POST_ATTEMPTS
-                    and round_post_retryable(error)):
+            reason = f"{type(error).__name__}: {error}"
+            if (isinstance(error, urllib.error.HTTPError) and error.code == 422
+                    and payload.get("advice") is not None):
+                log.emit("round_post_advice_rejected", round_id=round_id,
+                         http_status=422, reason=reason)
+                payload["advice"] = advice = None
+                ai_source, ai_reused = "rejected_422", False
+                state.ai_cache = None
+                ai_observation.update(ai_source=ai_source, ai_reused=ai_reused)
+                failure_observation.update(ai_source=ai_source, ai_reused=ai_reused)
+                request_bytes = len(json_payload_bytes(payload))
+                # Give the advice-free payload exactly one attempt, even if the
+                # transient retry budget was already used by the original payload.
+                post_limit = post_attempts + 1
+                continue
+            if post_attempts < post_limit and round_post_retryable(error):
                 log.emit("round_post_retry", round_id=round_id,
-                         attempt=post_attempts,
-                         reason=f"{type(error).__name__}: {error}",
+                         attempt=post_attempts, reason=reason,
                          delay_ms=round(ROUND_POST_RETRY_SECS * 1_000))
                 time.sleep(ROUND_POST_RETRY_SECS)
                 continue
             log.emit("round_post_failed", round_id=round_id,
-                     reason=f"{type(error).__name__}: {error}",
+                     reason=reason,
                      attempts=post_attempts,
                      request_bytes=request_bytes,
                      **round_post_error_fields(error),
@@ -900,14 +1035,21 @@ def run_round(*, config: "Config", kernel: Kernel, log: Log,
         return False
     state.record(round_id, response)
     fields = round_log_fields(response)
-    if config.ai_on and config.ai_cadence > 1:
+    if fields["ai"]["ok"] is True and not ai_reused and isinstance(advice, Mapping):
+        state.last_guardrail_day = day
+        state.last_guardrail_advice = dict(advice)
+    if ai_checked_at is not None:
         # Only the Rust kernel decides whether the raw advice was valid.
         if fields["ai"]["ok"] is not True:
             state.ai_cache = None
         elif not ai_reused and isinstance(advice, Mapping) and advice:
             row = response.get("round")
             if not isinstance(row, Mapping) or row.get("idempotent") is not True:
-                state.ai_cache = CachedAdvice(advice, len(state.round_ids), holding_prices, marked_equity)
+                cached = CachedAdvice(advice, len(state.round_ids), holding_prices,
+                                      marked_equity, ai_checked_at)
+                state.ai_cache = cached
+                if ai_track == "full":
+                    state.full_ai_cache = cached
     log.emit("round", round_id=round_id, quote_time=payload["quote_time"],
              quote_time_estimated=bool(snapshot.get("quote_time_estimated")),
              history_status=(snapshot.get("history") or {}).get("status"),
@@ -1045,18 +1187,24 @@ def run_loop(config: Config, *, log: Log | None = None) -> int:
                 waits = 0
                 if check_startup_slot:
                     check_startup_slot = False
+                    wait = seconds_to_next_boundary(now, config.interval)
                     try:
                         covered = startup_slot_is_committed(kernel, now, config.interval)
                     except (OSError, ValueError, LoopError) as error:
                         log.emit("startup_round_check_failed", reason=type(error).__name__)
                         wait_for_boundary = True
                     else:
-                        wait_for_boundary = covered
+                        # An off-slot startup round can overrun the next slot
+                        # and leave a permanent gap in the day's watch report.
+                        wait_for_boundary = covered or wait < STARTUP_MIN_ROUND_WINDOW_SECS
                         if covered:
                             state.start_day(now.date().isoformat())
                             log.emit("startup_slot_already_committed", local_time=now.isoformat())
+                        elif wait_for_boundary:
+                            log.emit("startup_waiting_for_boundary", local_time=now.isoformat(),
+                                     seconds=round(wait, 3))
                     if wait_for_boundary:
-                        next_tick = now.timestamp() + seconds_to_next_boundary(now, config.interval)
+                        next_tick = now.timestamp() + wait
                         clock = local_now(config.clock, config.zone).timestamp()
                         config.sleep(max(0, next_tick - clock))
                         continue

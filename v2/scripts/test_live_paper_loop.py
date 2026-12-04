@@ -15,6 +15,7 @@ from pathlib import Path
 import sys
 import unittest
 from unittest import mock
+from urllib.error import HTTPError
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -334,6 +335,21 @@ class LivePaperLoopTests(unittest.TestCase):
         self.assertEqual(record["blocked_top3"],
                          [["cash_budget", 2], ["t_plus_one", 1]])
 
+    def test_a_422_without_advice_is_not_retried(self):
+        config = make_config(FakeOpener())
+        kernel = mock.Mock(spec=loop.Kernel)
+        output = io.StringIO()
+        with (HTTPError(loop.ROUND_SUMMARY_PATH, 422, "invalid quotes", None, io.BytesIO()) as error,
+              loop.Log(None, stdout=output) as log):
+            kernel.post.side_effect = error
+            posted = loop.run_round(config=config, kernel=kernel, log=log,
+                                    state=loop.RoundState(), snapshot=snapshot())
+
+        self.assertFalse(posted)
+        self.assertEqual(kernel.post.call_count, 1)
+        event = json.loads(output.getvalue())
+        self.assertEqual((event["event"], event["http_status"]), ("round_post_failed", 422))
+
     def test_a_stale_quote_is_not_posted(self):
         # The Rust live-loop already refuses a snapshot it cannot place in the
         # session; the Python scheduler accepted one whose source time was
@@ -406,6 +422,39 @@ class LivePaperLoopTests(unittest.TestCase):
                 log=log, state=loop.RoundState(), snapshot=fresh)
         self.assertFalse(posted, "a quote that aged 15 minutes must not trade")
         self.assertFalse(any(posts_round(call[1]) for call in opener.calls))
+
+    def test_initial_quote_age_and_ai_wait_count_toward_the_same_limit(self):
+        captured = beijing("2026-11-13", 10, 12)
+        clock = AdvancingClock(captured)
+        raw = {**snapshot(quote_time=(captured - timedelta(minutes=9)).isoformat()),
+               "fetched_at": captured.isoformat()}
+        opener = FakeOpener(post={"/settings/ai-advice": {"ok": True, "advice": {"confidence": 80}}})
+        config = make_config(opener, ai_on=True, clock=clock)
+        kernel = loop.Kernel(config.api, opener=opener)
+        real_post = kernel.post
+
+        def post(path, payload, **kwargs):
+            if path == "/v2/settings/ai-advice":
+                clock.sleep(120)
+            return real_post(path, payload, **kwargs)
+
+        output = io.StringIO()
+        with (loop.Log(None, stdout=output) as log,
+              mock.patch.object(kernel, "post", side_effect=post),
+              mock.patch.object(loop.time, "monotonic",
+                                side_effect=lambda: (clock.now - captured).total_seconds()),
+              mock.patch.object(loop, "fetch_optional_blocks",
+                                return_value=dict.fromkeys(("news", "heat", "northbound")))):
+            posted = loop.run_round(config=config, kernel=kernel, log=log,
+                                    state=loop.RoundState(), snapshot=raw)
+
+        self.assertFalse(posted)
+        self.assertTrue(any(url.endswith("/settings/ai-advice") for _, url, _ in opener.calls))
+        self.assertFalse(any(posts_round(url) for _, url, _ in opener.calls))
+        event = json.loads(output.getvalue().splitlines()[-1])
+        self.assertEqual(event["event"], "round_skipped")
+        self.assertIn("quote_stale", event["reason"])
+        self.assertIn("660s", event["reason"])
 
     def test_a_hung_advice_call_cannot_stall_the_round(self):
         # The 2026-11-24 pattern: connect() to a dead provider stays in
@@ -637,6 +686,27 @@ class LivePaperLoopTests(unittest.TestCase):
         self.assertEqual(sum(posts_round(path) for _, path, _ in opener.calls), 1)
         self.assertIn("startup_slot_already_committed", output.getvalue())
 
+    def test_resident_startup_46_seconds_before_boundary_waits_for_the_slot(self):
+        clock = AdvancingClock(beijing("2026-11-13", 10, 41, 14))
+        opener = FakeOpener()
+        sleep = mock.Mock(side_effect=clock.sleep)
+        config = make_config(opener, clock=clock, sleep=sleep, max_rounds=1)
+        scan_starts = []
+
+        def slow_feed(*args, **kwargs):
+            scan_starts.append(clock.now)
+            clock.sleep(55)  # An immediate round would cross 10:42.
+            stamp = clock.now.isoformat()
+            return {**snapshot(), "quote_time": stamp, "fetched_at": stamp}
+
+        config.feed_builder.side_effect = slow_feed
+        with loop.Log(None, stdout=io.StringIO()) as log:
+            self.assertEqual(loop.run_loop(config, log=log), 0)
+        sleep.assert_called_once_with(46.0)
+        self.assertEqual(scan_starts, [beijing("2026-11-13", 10, 42)])
+        rounds = [body["round_id"] for _, url, body in opener.calls if posts_round(url)]
+        self.assertEqual(rounds, ["2026-11-13-104255"])
+
     def test_once_reports_feed_failure_without_posting_or_sleeping(self):
         opener = FakeOpener()
         sleep = mock.Mock()
@@ -687,21 +757,23 @@ class LivePaperLoopTests(unittest.TestCase):
                 msg=f"at {now.isoformat()}")
 
     def test_a_round_crossing_a_boundary_does_not_immediately_scan_again(self):
-        clock = AdvancingClock(beijing("2026-11-13", 10, 2, 59))
+        # Exactly 60 seconds left still permits startup; an unusually slow
+        # round then crosses the next boundary and must not run twice.
+        clock = AdvancingClock(beijing("2026-11-13", 10, 2))
         scan_starts = []
         opener = FakeOpener()
         config = make_config(opener, clock=clock, sleep=clock.sleep, max_rounds=2)
 
         def slow_feed(*args, **kwargs):
             scan_starts.append(clock.now)
-            clock.sleep(35)
+            clock.sleep(95)
             quote_time = clock.now.isoformat()
             return {**snapshot(), "quote_time": quote_time, "fetched_at": quote_time}
 
         config.feed_builder.side_effect = slow_feed
         with loop.Log(None, stdout=io.StringIO()) as log:
             self.assertEqual(loop.run_loop(config, log=log), 0)
-        self.assertEqual(scan_starts, [beijing("2026-11-13", 10, 2, 59),
+        self.assertEqual(scan_starts, [beijing("2026-11-13", 10, 2),
                                       beijing("2026-11-13", 10, 6)])
 
     def test_loop_stays_resident_after_the_close(self):
@@ -907,6 +979,67 @@ class DigestVisibilityTests(unittest.TestCase):
         digest = loop.market_digest({"quotes": []}, account={}, trades=trades)
         self.assertEqual([fill["round_id"] for fill in digest["recent_trades"]],
                          [f"r-{n}" for n in range(12, 4, -1)])
+
+    def test_compact_digest_keeps_only_the_shortlist_holdings_and_flagged_rows(self):
+        quotes = [self._quote(f"600{i:03}.SH", 1_000 + i, 1_000)
+                  for i in range(1, 81)]
+        held_symbol, trap_symbol = "000001.SZ", "000002.SZ"
+        quotes.extend([
+            self._quote(held_symbol, 940, 1_000, high=940, low=920),
+            {**self._quote(trap_symbol, 930, 1_000, high=1_000, low=920), "open_cents": 930},
+            self._quote("600999.SH", 1_100, 1_000, high=1_100, low=1_000),
+        ])
+        account = {
+            "slots": [{"slot": "steady", "cash_cents": 10_000}],
+            "positions": [{"slot": "steady", "symbol": held_symbol,
+                           "quantity": 100, "avg_cost_cents": 1_000}],
+        }
+        trades = [{"symbol": "000003.SZ", "side": "sell", "reason": "hard_stop"}]
+        full = loop.market_digest(snapshot(quotes=quotes), account=account, trades=trades)
+        fast = loop.market_digest(snapshot(quotes=quotes), account=account, trades=trades,
+                                  compact=True)
+        self.assertEqual((full["ai_track"], fast["ai_track"]), ("full", "fast"))
+        self.assertEqual(len(fast["ranked_candidates"]), 10)
+        self.assertEqual(fast["ranked_candidates"], full["ranked_candidates"][:10])
+        rows = [row[0] for row in fast["market_table"]["rows"]]
+        self.assertEqual(rows[:10], [row["symbol"] for row in fast["ranked_candidates"]])
+        self.assertCountEqual(rows[10:], [held_symbol, trap_symbol])
+        self.assertGreaterEqual(len(full["market_table"]["rows"]), 80)
+        self.assertLess(len(json.dumps(fast)), len(json.dumps(full)) / 2)
+        self.assertIn("slot_candidates", full)
+        self.assertNotIn("slot_candidates", fast)
+        for key in ("market_sentiment", "held_positions", "slots",
+                    "recent_trades", "recent_bull_trap_lessons"):
+            self.assertTrue(fast[key], key)
+            self.assertEqual(fast[key], full[key])
+        self.assertEqual(fast["market_sentiment"]["touched_limit_up_count"], 1)
+
+    def test_full_market_table_caps_the_head_but_keeps_holdings_and_traps(self):
+        quotes = [self._quote(f"600{i:03}.SH", 1_030, 1_000) for i in range(420)]
+        held_symbol, trap_symbol = "000001.SZ", "000002.SZ"
+        quotes.extend([
+            self._quote(held_symbol, 940, 1_000),
+            {**self._quote(trap_symbol, 930, 1_000, high=1_000, low=920), "open_cents": 930},
+        ])
+        account = {"positions": [{"slot": "steady", "symbol": held_symbol,
+                                  "quantity": 100, "avg_cost_cents": 1_000}]}
+        table = loop.market_digest(snapshot(quotes=quotes), account=account,
+                                   trades=[])["market_table"]
+        self.assertEqual(table["ranked_rows"], 200)
+        self.assertCountEqual([row[0] for row in table["rows"][200:]],
+                              [held_symbol, trap_symbol])
+
+    def test_compact_table_stays_small_when_the_whole_market_is_flagged(self):
+        quotes = [{**self._quote(f"600{i:03}.SH", 990, 1_000, high=1_050, low=980),
+                   "open_cents": 1_000} for i in range(80)]
+        full = loop.market_digest(snapshot(quotes=quotes), account=None, trades=None)
+        fast = loop.market_digest(snapshot(quotes=quotes), account=None, trades=None, compact=True)
+        self.assertEqual(len(full["market_table"]["rows"]), 80)
+        rows = fast["market_table"]["rows"]
+        risk_column = fast["market_table"]["cols"].index("bull_trap_risk")
+        self.assertGreater(len(rows), 10, "keep useful exceptions beyond the shortlist")
+        self.assertLess(len(rows), 60, "a broad selloff must not bloat the fast digest")
+        self.assertTrue(all(row[risk_column] >= 30 for row in rows))
 
     def test_the_digest_carries_names_and_positions_to_the_model(self):
         snapshot = {
@@ -1133,16 +1266,68 @@ class SentimentLimitTests(unittest.TestCase):
                   self.quote("600002.SH", 1040, 1000, limit_up=1050)]   # 4%, below
         self.assertEqual(ai.compute_market_sentiment(quotes)["limit_up_count"], 1)
 
-    def test_the_flat_fallback_only_applies_without_a_published_limit(self):
+    def test_standard_board_fallback_only_applies_without_a_published_limit(self):
         # With a published limit, the band decides; a 30% board name at +10% is
         # nowhere near its ceiling and must not be counted.
         quotes = [self.quote("830001.BJ", 1100, 1000, limit_up=1300)]
         result = ai.compute_market_sentiment(quotes)
         self.assertEqual(result["limit_up_count"], 0)
-        # Without a published limit the 9.5% fallback still applies.
-        quotes = [self.quote("600003.SH", 1100, 1000)]
+        # Without a published limit, compare against the board's estimated price.
+        quotes = [self.quote("600003.SH", 1100, 1000),
+                  self.quote("301001.SZ", 1199, 1000),
+                  self.quote("920001.BJ", 1299, 1000)]
         result = ai.compute_market_sentiment(quotes)
         self.assertEqual(result["limit_up_count"], 1)
+
+    def test_blown_limit_up_uses_the_peak_and_the_same_ceiling_as_the_seal(self):
+        quotes = [
+            self.quote("600001.SH", 1050, 1000, limit_up=1050),
+            {**self.quote("600002.SH", 1040, 1000, limit_up=1050), "high_cents": 1050},
+            # 1005 * 1.10 = 1105.5 cents; round to the 1106-cent tick.
+            {**self.quote("600003.SH", 1060, 1005), "high_cents": 1106},
+            {**self.quote("600004.SH", 1060, 1005), "high_cents": 1105},
+            {**self.quote("920001.BJ", 1250, 1000, limit_up=1300), "high_cents": 1299},
+            {**self.quote("600005.SH", 1060, 1000), "high_cents": 1100, "tradable": False},
+        ]
+        result = ai.compute_market_sentiment(quotes)
+        self.assertEqual(result["limit_up_count"], 1)
+        self.assertEqual(result["touched_limit_up_count"], 3)
+        self.assertEqual(result["blown_limit_up_count"], 2)
+        self.assertEqual(result["blown_limit_up_rate_bps"], 6667)
+        self.assertGreater(result["surge_fade_count"], result["blown_limit_up_count"])
+
+    def test_no_observed_touch_has_unknown_rate_not_zero(self):
+        quote = self.quote("600001.SH", 1100, 1000, limit_up=1100)
+        self.assertEqual(ai.compute_market_sentiment([quote])["blown_limit_up_rate_bps"], 0)
+        del quote["high_cents"]
+        result = ai.compute_market_sentiment([quote])
+        self.assertEqual(result["touched_limit_up_count"], 0)
+        self.assertEqual(result["blown_limit_up_count"], 0)
+        self.assertIsNone(result["blown_limit_up_rate_bps"])
+        self.assertEqual(result["limit_up_ladder"],
+                         {"max_streak": 1, "multi_board_count": 0, "tiers": {}})
+        result = ai.compute_market_sentiment([])
+        self.assertIsNone(result["blown_limit_up_rate_bps"])
+        self.assertEqual(result["limit_up_ladder"],
+                         {"max_streak": 0, "multi_board_count": 0, "tiers": {}})
+
+    def test_limit_up_ladder_counts_only_consecutive_prior_boards_for_sealed_names(self):
+        quotes = [
+            {**self.quote("600001.SH", 1320, 1200, limit_up=1320),
+             "trailing_closes": [1000, 1100, 1000, 1095, 1200]},  # two, then a break
+            {**self.quote("300001.SZ", 1578, 1315, limit_up=1578),
+             "trailing_closes": [1000, 1100, 1315]},  # +10% is not a ChiNext board
+            {**self.quote("688001.SH", 1434, 1195, limit_up=1434),
+             "trailing_closes": [1000, 1195]},  # exactly +19.5%
+            {**self.quote("920001.BJ", 1677, 1290, limit_up=1677),
+             "trailing_closes": [1000, 1290]},  # exactly +29%
+            {**self.quote("830001.BJ", 1676, 1289, limit_up=1676),
+             "trailing_closes": [1000, 1289]},  # less than +29%
+            {**self.quote("600002.SH", 1300, 1210, limit_up=1331), "high_cents": 1331,
+             "trailing_closes": [1000, 1100, 1210]},  # touched but not sealed
+        ]
+        self.assertEqual(ai.compute_market_sentiment(quotes)["limit_up_ladder"],
+                         {"max_streak": 3, "multi_board_count": 4, "tiers": {"2": 3, "3": 1}})
 
 
 class PromptCacheShapeTests(unittest.TestCase):
@@ -1173,6 +1358,27 @@ class PromptCacheShapeTests(unittest.TestCase):
             self.assertNotIn(per_round, payload["stable"],
                              f"{per_round} changes every round and breaks the prefix")
 
+    def test_full_and_fast_share_the_exact_static_prefix(self):
+        source = snapshot()
+        full = ai.market_digest(source, account=None, trades=None)
+        fast = ai.market_digest({**source, "quote_time": "13:03"}, account=None,
+                                trades=None, compact=True)
+        for digest in (full, fast):
+            ai.attach_track_record(digest, {"by_regime": {"mixed": {"cases": 5}}})
+            ai.attach_resident_memory(digest, "只用可核对的数据")
+        first = ai.digest_messages(ai.LIVE_SYSTEM_PROMPT, full)
+        second = ai.digest_messages(ai.LIVE_SYSTEM_PROMPT, fast)
+        self.assertEqual(first[0], second[0])
+        prefix_delimiter = b',"round":'
+        self.assertEqual(first[1]["content"].encode().split(prefix_delimiter, 1)[0],
+                         second[1]["content"].encode().split(prefix_delimiter, 1)[0])
+        for messages, track in ((first, "full"), (second, "fast")):
+            payload = json.loads(messages[1]["content"])
+            self.assertEqual(payload["round"]["ai_track"], track)
+            self.assertNotIn("ai_track", payload["stable"])
+            self.assertNotIn("market_sentiment", payload["stable"])
+            self.assertEqual(payload["round"]["market_sentiment"], full["market_sentiment"])
+
 
 class PromptContractTests(unittest.TestCase):
     """The kernel adds entry_delta to the threshold, so the sign must be spelled
@@ -1184,6 +1390,18 @@ class PromptContractTests(unittest.TestCase):
         self.assertIn("正值提高开仓门槛", prompt)
         self.assertIn("负值降低门槛", prompt)
         self.assertIn("reason 说防守", prompt)
+
+    def test_prompt_distinguishes_blown_limits_from_surge_fades_and_explains_ladder(self):
+        for guidance in (
+            "blown_limit_up_rate_bps 是真实炸板率（触及涨停后开板占比",
+            "surge_fade_rate_bps（冲高回落占比）",
+            "limit_up_ladder",
+            "max_streak 是最高连板高度",
+            "multi_board_count 是连板家数",
+            "tiers 是各高度的家数",
+        ):
+            with self.subTest(guidance=guidance):
+                self.assertIn(guidance, loop.LIVE_SYSTEM_PROMPT)
 
     def test_prompt_requests_adversarial_thesis_and_invalidation_in_cents(self):
         prompt = loop.LIVE_SYSTEM_PROMPT
@@ -1666,16 +1884,18 @@ class AiCadenceTests(unittest.TestCase):
         events = [json.loads(line) for line in output.getvalue().splitlines()]
         return next(event for event in events if event["event"] == "round"), events
 
-    def assert_fresh(self, result, trigger):
+    def assert_fresh(self, result, trigger, *, track="full"):
         row, events = result
         self.assertEqual((row["ai_source"], row["ai_reused"], row["ai_trigger"]),
                          ("settings", False, trigger))
+        self.assertEqual(row["ai_track"], track)
         self.assertEqual(sum(event["event"] == "ai_usage" for event in events), 1)
 
     def assert_cached(self, result):
         row, events = result
         self.assertEqual((row["ai_source"], row["ai_reused"], row["ai_trigger"], row["attempts"]),
                          ("cached", True, None, 0))
+        self.assertEqual(row["ai_track"], "cached")
         self.assertFalse(any(event["event"] == "ai_usage" for event in events))
 
     def assert_ai_calls(self, count):
@@ -1687,10 +1907,59 @@ class AiCadenceTests(unittest.TestCase):
     def test_quiet_rounds_send_cached_advice_without_scraping_or_calling_ai(self):
         self.assert_fresh(self.run_at(10, 0), "initial")
         self.assert_cached(self.run_at(10, 3))
+        self.opener.fail_get.add("/settings")
         self.assert_cached(self.run_at(10, 6))
         self.assert_ai_calls(1)
         sent = [payload["advice"] for _, url, payload in self.opener.calls if posts_round(url)]
         self.assertEqual(sent, [self.advice] * 3)
+
+    def test_disabling_ai_immediately_disables_cached_advice(self):
+        self.assert_fresh(self.run_at(10, 0), "initial")
+        self.assertIsNotNone(self.state.last_guardrail_advice)
+        self.opener.get["/settings"] = {"ai_enabled": False}
+
+        with mock.patch.object(self.kernel, "get", wraps=self.kernel.get) as get:
+            row, _ = self.run_at(10, 3, accepted=False)
+
+        get.assert_any_call("/v2/settings", timeout=2)
+        self.assertEqual((row["ai_source"], row["ai_reused"], row["ai_track"]),
+                         ("disabled", False, None))
+        self.assertFalse(row["advice"])
+        self.assertIsNone(self.opener.calls[-1][2]["advice"])
+        self.assertIsNone(self.state.ai_cache)
+        self.assertIsNone(self.state.full_ai_cache)
+        self.assertIsNone(self.state.last_guardrail_advice)
+        self.assert_ai_calls(1)
+
+    def test_round_retries_without_advice_after_a_422(self):
+        self.assert_fresh(self.run_at(10, 0), "initial")
+        posted_payloads = []
+        retry_cache = []
+        real_post = self.kernel.post
+
+        def post(path, payload, **kwargs):
+            self.assertEqual(path, loop.ROUND_SUMMARY_PATH)
+            posted_payloads.append(dict(payload))
+            if len(posted_payloads) == 1:
+                raise error
+            retry_cache.append(self.state.ai_cache)
+            return real_post(path, payload, **kwargs)
+
+        with (HTTPError(loop.ROUND_SUMMARY_PATH, 422, "invalid advice", None, io.BytesIO()) as error,
+              mock.patch.object(self.kernel, "post", side_effect=post)):
+            row, events = self.run_at(10, 3, accepted=False)
+
+        first, second = posted_payloads
+        self.assertEqual(first["advice"], self.advice)
+        self.assertEqual(second, {**first, "advice": None})
+        self.assertEqual(retry_cache, [None])
+        self.assertEqual((row["ai_source"], row["ai_reused"], row["advice"], row["post_attempts"]),
+                         ("rejected_422", False, False, 2))
+        rejected, = (event for event in events if event["event"] == "round_post_advice_rejected")
+        self.assertEqual((rejected["round_id"], rejected["http_status"]), (first["round_id"], 422))
+        self.assertIn("invalid advice", rejected["reason"])
+        self.assertIn(first["round_id"], self.state.round_ids)
+        self.assert_ai_calls(1)
 
     def test_cadence_refreshes_on_the_third_round_after_fresh_advice(self):
         self.assert_fresh(self.run_at(10, 0), "initial")
@@ -1722,8 +1991,54 @@ class AiCadenceTests(unittest.TestCase):
         self.account["positions"][0]["quantity"] = 100
         self.assert_fresh(self.run_at(10, 0), "initial")
         self.assert_cached(self.run_at(10, 3, price=986))
-        self.assert_fresh(self.run_at(10, 6, price=985), "price_move")
+        self.assert_fresh(self.run_at(10, 6, price=985), "price_move", track="fast")
+        digests = [body for _, url, body in self.opener.calls if url.endswith("/settings/ai-advice")]
+        self.assertEqual([digest["ai_track"] for digest in digests], ["full", "fast"])
         self.assert_ai_calls(2)
+
+    def test_fast_advice_keeps_full_blocks_but_replaces_the_other_advice(self):
+        full_only, shared, fast_only = "688262.SH", "600000.SH", "000001.SZ"
+        full = {**self.advice, "blocked_symbols": [full_only, shared], "bias": -6,
+                "suggestions": [{"symbol": "600519.SH", "slot": "steady", "side": "hold"}]}
+        self.opener.post["/settings/ai-advice"] = {**self.settings_reply, "advice": full}
+        self.assert_fresh(self.run_at(10, 0), "initial")
+        fast = {"confidence": 91, "bias": -2, "entry_delta": 4, "weight_tilt_bps": -50,
+                "suggestions": [], "reason": "new evidence", "blocked_symbols": [shared, fast_only]}
+        self.opener.post["/settings/ai-advice"] = {**self.settings_reply, "advice": fast}
+        self.assert_fresh(self.run_at(10, 3, price=980), "price_move", track="fast")
+        self.assert_cached(self.run_at(10, 6, price=980))
+        merged = {**fast, "blocked_symbols": [full_only, shared, fast_only]}
+        sent = [body["advice"] for _, url, body in self.opener.calls if posts_round(url)]
+        self.assertEqual(sent, [full, merged, merged])
+
+    def test_fast_direct_fallback_preserves_full_blocks_and_raw_model_answer(self):
+        self.opener.post["/settings/ai-advice"] = {"ok": False, "error": "empty_content"}
+        self.opener.llm = {"confidence": 92, "blocked_symbols": ["688262.SH"]}
+        first, _ = self.run_at(10, 0)
+        self.assertEqual((first["ai_source"], first["ai_track"]), ("direct", "full"))
+        fast = {"confidence": 91, "blocked_symbols": ["000001.SZ"], "reason": "updated"}
+        self.opener.llm = fast
+        second, _ = self.run_at(10, 3, price=980)
+        self.assertEqual((second["ai_source"], second["ai_track"]), ("direct", "fast"))
+        self.assertEqual(self.opener.calls[-1][2]["advice"],
+                         {"model": self.config.llm_model, "raw_advice": fast,
+                          "blocked_symbols": ["688262.SH", "000001.SZ"]})
+
+    def test_full_advice_expires_at_fifteen_minutes_even_after_a_fast_refresh(self):
+        self.config.ai_cadence = 20
+        self.assert_fresh(self.run_at(10, 0), "initial")
+        self.assert_fresh(self.run_at(10, 14, price=980), "price_move", track="fast")
+        self.assert_fresh(self.run_at(10, 15, price=980), "cadence")
+        self.assert_ai_calls(3)
+
+    def test_price_move_uses_full_advice_after_five_rounds_even_before_fifteen_minutes(self):
+        self.config.ai_cadence = 20
+        self.assert_fresh(self.run_at(10, 0), "initial")
+        for minute in range(1, 5):
+            self.assert_fresh(self.run_at(10, minute, price=1_000 - 20 * minute),
+                              "price_move", track="fast")
+        self.assert_fresh(self.run_at(10, 5, price=900), "price_move")
+        self.assert_ai_calls(6)
 
     def test_equity_move_uses_current_quotes_and_includes_80_bps(self):
         # 800 shares: a rise of 10 cents moves total equity exactly 8,000
@@ -1745,10 +2060,12 @@ class AiCadenceTests(unittest.TestCase):
         self.assert_fresh(self.run_at(9, 30), "initial")
         self.assert_fresh(self.run_at(9, 45), "session_window")
         self.assert_cached(self.run_at(9, 46))
+        # Refresh the expired morning advice before testing the closing edge.
+        self.assert_fresh(self.run_at(14, 36), "cadence")
         self.assert_cached(self.run_at(14, 39))
         self.assert_fresh(self.run_at(14, 40), "session_window")
         self.assert_fresh(self.run_at(15, 0), "session_window")
-        self.assert_ai_calls(4)
+        self.assert_ai_calls(5)
 
     def test_advice_is_not_reused_on_the_next_trading_day_or_after_rejection(self):
         self.assert_fresh(self.run_at(10, 0), "initial")
@@ -1765,6 +2082,122 @@ class AiCadenceTests(unittest.TestCase):
         self.opener.post["/settings/ai-advice"] = self.settings_reply
         self.assert_fresh(self.run_at(10, 6), "initial")
         self.assert_ai_calls(3)
+
+    def test_transient_timeout_on_cadence_falls_back_to_guardrail_without_restoring_cache(self):
+        self.settings_reply["advice"]["blocked_symbols"] = ["688262.SH", "002642.SZ"]
+        self.settings_reply["advice"]["suggestions"] = [
+            {"symbol": "600519.SH", "side": "buy", "score_delta": 5, "reason": "stale buy"}
+        ]
+        self.settings_reply["advice"]["entry_delta"] = 4
+        self.assert_fresh(self.run_at(10, 0), "initial")
+        self.assert_cached(self.run_at(10, 3))
+        self.assert_cached(self.run_at(10, 6))
+        # Cadence refresh at 10:09 times out transiently.
+        self.opener.post["/settings/ai-advice"] = {
+            "ok": False, "error": "ai_http_error: timeout: global",
+        }
+        row, events = self.run_at(10, 9)
+        self.assertEqual(row["ai_trigger"], "cadence")
+        self.assertEqual(row["ai_source"], "cached_guardrail")
+        self.assertEqual(row["ai_track"], "cached_guardrail")
+        self.assertTrue(row["ai_reused"])
+        self.assertTrue(row["advice"])
+        self.assertTrue(any(e["event"] == "ai_guardrail_fallback" for e in events))
+        round_posts = [payload for _, url, payload in self.opener.calls if posts_round(url)]
+        guardrail = round_posts[-1]["advice"]
+        self.assertEqual(guardrail["blocked_symbols"], ["688262.SH", "002642.SZ"])
+        self.assertEqual(guardrail["suggestions"], [])
+        self.assertGreaterEqual(guardrail["entry_delta"], 10)
+        self.assertLessEqual(guardrail["weight_tilt_bps"], -300)
+        self.assertLessEqual(guardrail["bias"], 0)
+        # Cache stays invalidated so the next round immediately forces a fresh call.
+        self.opener.post["/settings/ai-advice"] = self.settings_reply
+        self.assert_fresh(self.run_at(10, 12), "initial")
+
+    def test_consecutive_timeouts_keep_the_guardrail_only_on_the_same_day(self):
+        blocked = ["688262.SH"]
+        self.advice.update(blocked_symbols=blocked, suggestions=[
+            {"symbol": "600519.SH", "slot": "steady", "side": "buy"},
+        ])
+        self.assert_fresh(self.run_at(10, 0, trades=({"side": "buy"},)), "initial")
+        self.opener.post["/settings/ai-advice"] = {
+            "ok": False, "error": "ai_http_error: timeout: global",
+        }
+        for minute, trigger in ((3, "post_trade"), (6, "initial")):
+            with self.subTest(minute=minute):
+                row, _ = self.run_at(10, minute)
+                self.assertEqual((row["ai_source"], row["ai_trigger"]),
+                                 ("cached_guardrail", trigger))
+                sent = self.opener.calls[-1][2]["advice"]
+                self.assertIsNotNone(sent)
+                self.assertEqual(sent["blocked_symbols"], blocked)
+                self.assertEqual(sent["suggestions"], [])
+                self.assertIsNone(self.state.ai_cache)
+
+        row, _ = self.run_at(10, 0, day="2026-11-16", accepted=False)
+        self.assertFalse(row["advice"])
+        self.assertIsNone(self.opener.calls[-1][2]["advice"])
+        self.assert_ai_calls(4)
+
+    def test_fast_peer_disconnected_retries_settings_once_and_recovers(self):
+        self.assert_fresh(self.run_at(9, 30), "initial")
+        calls = {"n": 0}
+        real_post = self.kernel.post
+
+        def flaky_post(path, payload, **kwargs):
+            if path == "/v2/settings/ai-advice":
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return {"ok": False, "error": "ai_http_error: io: Peer disconnected"}
+            return real_post(path, payload, **kwargs)
+
+        with mock.patch.object(self.kernel, "post", side_effect=flaky_post):
+            row, events = self.run_at(9, 33)
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(row["ai_source"], "settings")
+        self.assertFalse(row["ai_reused"])
+        self.assertTrue(row["advice"])
+        self.assertTrue(any(e["event"] == "ai_settings_retry" for e in events))
+        round_posts = [payload for _, url, payload in self.opener.calls if posts_round(url)]
+        self.assertIsNotNone(round_posts[-1]["advice"])
+
+    def test_held_positions_projects_t1_rollover_on_new_trading_day(self):
+        account = {
+            "as_of_round_id": "2026-12-03-145706",
+            "positions": [
+                {
+                    "symbol": "688262.SH",
+                    "slot": "steady",
+                    "quantity": 200,
+                    "sellable_quantity": 0,
+                    "avg_cost_cents": 2610,
+                    "updated_at": "2026-12-03T09:41:30+08:00",
+                },
+                {
+                    "symbol": "000525.SZ",
+                    "slot": "steady",
+                    "quantity": 600,
+                    "sellable_quantity": 0,
+                    "avg_cost_cents": 580,
+                    "updated_at": "2026-12-04T09:29:00+08:00",
+                },
+            ],
+        }
+        quotes = [
+            {"symbol": "688262.SH", "price_cents": 3238, "prev_close_cents": 2800, "tradable": True},
+            {"symbol": "000525.SZ", "price_cents": 580, "prev_close_cents": 550, "tradable": True},
+        ]
+        # Before first round of 2026-12-04 commits (as_of_round_id is yesterday):
+        held_open = loop.held_positions(account, quotes, quote_day="2026-12-04")
+        by_sym = {h["symbol"]: h["sellable_quantity"] for h in held_open}
+        self.assertEqual(by_sym["688262.SH"], 200)
+        # Same-day account after Round 1 commits: yesterday's rollover already happened,
+        # today's new buy stays locked at 0.
+        account_after_r1 = dict(account, as_of_round_id="2026-12-04-093003")
+        held_r2 = loop.held_positions(account_after_r1, quotes, quote_day="2026-12-04")
+        by_sym_r2 = {h["symbol"]: h["sellable_quantity"] for h in held_r2}
+        self.assertEqual(by_sym_r2["688262.SH"], 200)
+        self.assertEqual(by_sym_r2["000525.SZ"], 0)
 
 
 if __name__ == "__main__":

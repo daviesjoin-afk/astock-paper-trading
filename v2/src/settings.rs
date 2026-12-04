@@ -515,14 +515,21 @@ fn live_advice_usage(parsed: &Value) -> LiveAdviceTokenUsage {
 /// fallback.
 ///
 /// The fallback exists for a provider that rejects the reasoning-off switch
-/// (an HTTP status error) or answers with unusable content. A transport
-/// timeout is neither: the provider is still working on the first request, so
-/// the retry only queues a second 21k-token call behind it and the round pays
-/// the timeout twice.
+/// (an HTTP status error), answers with unusable content or disconnects early.
+/// A timeout is different: the provider may still be working on the first
+/// request, and a retry only queues another large call behind it.
 fn advice_attempt_retryable(error: &str) -> bool {
-    error.starts_with("ai_empty_content")
+    if error.starts_with("ai_empty_content")
         || error.starts_with("ai_advice_parse_error")
         || error.contains("http status:")
+    {
+        return true;
+    }
+    let error = error.to_ascii_lowercase();
+    (error.contains("peer disconnected") || error.contains("unexpected eof"))
+        && !error.contains("timeout")
+        && !error.contains("connection reset")
+        && !error.contains("connection refused")
 }
 
 fn live_advice_attempts(settings: &SystemSettings, body: &Value) -> Vec<(Value, u64)> {    // The gateway honours `thinking: disabled` on some upstream accounts and
@@ -558,54 +565,56 @@ fn stamp_live_advice(mut advice: Value, settings: &SystemSettings, mode: &str) -
 /// A model that writes `"confidence": "7"` or `"blocked_symbols": null` is not
 /// making a different trading decision, but the strongly-typed round request
 /// rejects the whole body on a type mismatch — and then the deterministic
-/// strategy does not run either. Normalise the known fields here, drop ones
-/// that cannot be read, and leave anything unrecognised untouched (the kernel
-/// denies unknown fields, so the caller's own validation still applies).
+/// strategy does not run either. Normalise known fields and drop values that
+/// cannot be read as their declared type.
 fn normalize_live_advice(obj: &mut serde_json::Map<String, Value>) {
-    fn number(value: &Value) -> Option<i64> {
-        match value {
-            Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|v| v as i64)),
-            Value::String(text) => text.trim().parse::<f64>().ok().map(|v| v as i64),
-            _ => None,
-        }
-    }
-    for key in ["confidence", "bias"] {
-        let converted = obj.get(key).and_then(number).map(Value::from);
-        match converted {
-            Some(value) => {
-                obj.insert(key.to_string(), value);
-            }
-            None => {
-                obj.remove(key);
+    fn normalize_integers(fields: &mut serde_json::Map<String, Value>, keys: &[&str]) {
+        for &key in keys {
+            let Some(value) = fields.get_mut(key) else {
+                continue;
+            };
+            if let Some(number) = value
+                .as_i64()
+                .or_else(|| value.as_str()?.trim().parse::<i64>().ok())
+            {
+                *value = Value::from(number);
+            } else {
+                fields.remove(key);
             }
         }
     }
+
+    normalize_integers(
+        obj,
+        &["confidence", "bias", "entry_delta", "weight_tilt_bps"],
+    );
     for key in ["blocked_symbols", "avoid"] {
         if obj.get(key).is_some_and(Value::is_null) {
             obj.insert(key.to_string(), Value::Array(Vec::new()));
         }
     }
     for key in ["suggestions", "active_suggestions"] {
-        let Some(Value::Array(items)) = obj.get(key) else {
+        let Some(value) = obj.get_mut(key) else {
             continue;
         };
-        let cleaned: Vec<Value> = items
-            .iter()
-            .filter_map(|item| {
-                let mut item = item.as_object()?.clone();
-                if let Some(side) = item.get("side").and_then(Value::as_str) {
-                    let lowered = side.trim().to_ascii_lowercase();
-                    item.insert("side".to_string(), Value::String(lowered));
-                }
-                for field in ["target_weight_bps", "confidence"] {
-                    if let Some(value) = item.get(field).and_then(number) {
-                        item.insert(field.to_string(), Value::from(value));
-                    }
-                }
-                Some(Value::Object(item))
-            })
-            .collect();
-        obj.insert(key.to_string(), Value::Array(cleaned));
+        let Some(items) = value.as_array_mut() else {
+            *value = Value::Array(Vec::new());
+            continue;
+        };
+        items.retain_mut(|item| {
+            let Some(item) = item.as_object_mut() else {
+                return false;
+            };
+            if let Some(side) = item.get("side").and_then(Value::as_str) {
+                let lowered = side.trim().to_ascii_lowercase();
+                item.insert("side".to_string(), Value::String(lowered));
+            }
+            normalize_integers(
+                item,
+                &["score_delta", "weight_bps", "target_weight_bps", "confidence"],
+            );
+            true
+        });
     }
 }
 
@@ -680,8 +689,10 @@ mod tests {
                 "bias": "-3",
                 "blocked_symbols": null,
                 "suggestions": [
-                    {"symbol": "600000.SH", "side": "BUY", "target_weight_bps": "2500"},
-                    null
+                    {"symbol": "600000.SH", "side": "BUY", "target_weight_bps": "2500",
+                     "score_delta": "20", "weight_bps": "bad"},
+                    {"symbol": "000001.SZ", "side": "SELL", "weight_bps": " -250 "},
+                    null, "skip me", 27
                 ]
             }),
             &settings,
@@ -691,8 +702,37 @@ mod tests {
         assert_eq!(advice["bias"], json!(-3));
         assert_eq!(advice["blocked_symbols"], json!([]));
         assert_eq!(advice["suggestions"][0]["side"], json!("buy"));
-        assert_eq!(advice["suggestions"][0]["target_weight_bps"], json!(2500));
-        assert_eq!(advice["suggestions"].as_array().unwrap().len(), 1);
+        let advice: crate::intraday::Advice = serde_json::from_value(advice).unwrap();
+        assert_eq!(advice.suggestions.len(), 2);
+        assert_eq!(advice.suggestions[0].target_weight_bps, Some(2_500));
+        assert_eq!(advice.suggestions[0].score_delta, Some(20));
+        assert_eq!(advice.suggestions[0].weight_bps, None);
+        assert_eq!(advice.suggestions[1].weight_bps, Some(-250));
+    }
+
+    #[test]
+    fn non_array_suggestions_and_string_entry_delta_deserialize_as_advice() {
+        let settings = SystemSettings::default();
+        for suggestions in [Value::Null, json!({"symbol": "600000.SH"}), json!("bad")] {
+            let advice = stamp_live_advice(
+                json!({
+                    "suggestions": suggestions,
+                    "entry_delta": "10",
+                    "weight_tilt_bps": " -250 ",
+                    "confidence": "90",
+                    "bias": "9223372036854775808"
+                }),
+                &settings,
+                "advise",
+            );
+            assert_eq!(advice["suggestions"], json!([]));
+            let advice: crate::intraday::Advice = serde_json::from_value(advice).unwrap();
+            assert!(advice.suggestions.is_empty());
+            assert_eq!(advice.entry_delta, Some(10));
+            assert_eq!(advice.weight_tilt_bps, Some(-250));
+            assert_eq!(advice.confidence, Some(90));
+            assert_eq!(advice.bias, None);
+        }
     }
 
     #[test]
@@ -811,10 +851,17 @@ mod tests {
         // times out; a retry only queues behind it.
         assert!(!advice_attempt_retryable("ai_http_error: timeout: global"));
         assert!(!advice_attempt_retryable("ai_http_error: io: Connection reset"));
+        assert!(!advice_attempt_retryable("ai_http_error: io: Connection refused"));
         // These are the cases the reasoning fallback exists for.
         assert!(advice_attempt_retryable("ai_http_error: http status: 400"));
         assert!(advice_attempt_retryable("ai_empty_content"));
         assert!(advice_attempt_retryable("ai_advice_parse_error: expected value"));
+    }
+
+    #[test]
+    fn a_peer_disconnect_or_unexpected_eof_can_be_retried() {
+        assert!(advice_attempt_retryable("ai_http_error: Peer disconnected"));
+        assert!(advice_attempt_retryable("ai_http_error: Unexpected EOF"));
     }
 
     #[test]
