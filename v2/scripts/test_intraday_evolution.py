@@ -217,6 +217,216 @@ class OpportunityObservationTests(unittest.TestCase):
         self.assertEqual(self.observations()['buckets'], {})
 
 
+class VetoCalibrationTests(unittest.TestCase):
+    friday = '2026-11-20'
+    monday = '2026-11-23'
+    tuesday = '2026-11-24'
+
+    def setUp(self):
+        self.db = sqlite3.connect(':memory:')
+        self.addCleanup(self.db.close)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript('''
+            CREATE TABLE round(round_id PRIMARY KEY, regime, quote_count, trade_count,
+                started_at, finished_at, account_json);
+            CREATE TABLE trade(id, round_id, slot, symbol, side, quantity, price_cents,
+                fee_cents, reason);
+            CREATE TABLE decision(round_id, slot, symbol, score, threshold, side, blocked_reason,
+                reached_threshold INTEGER NOT NULL);
+            CREATE INDEX decision_by_round ON decision(round_id);
+            CREATE TABLE quote_snapshot(round_id, symbol, price_cents, name, prev_close_cents,
+                open_cents, high_cents, low_cents, limit_up_cents, limit_down_cents, volume, amount,
+                PRIMARY KEY(round_id, symbol));
+            CREATE TABLE ai_observation(round_id, application_json, model, raw_advice);
+            CREATE TABLE evolution(day, accepted);
+        ''')
+        self.round('2026-11-19', '150000', {})
+
+    def round(self, day, clock, prices, *, stamp=None):
+        round_id = f'{day}-{clock}'
+        captured = f'{day}T{clock[:2]}:{clock[2:4]}:{clock[4:]}+08:00'
+        account = json.dumps({'positions': [], 'equity_cents': 1_000_000})
+        self.db.execute('INSERT INTO round VALUES (?,?,?,?,?,?,?)',
+                        (round_id, 'mixed', len(prices), 0, captured, stamp or captured, account))
+        self.db.executemany('INSERT INTO quote_snapshot(round_id,symbol,price_cents) VALUES(?,?,?)',
+                            [(round_id, symbol, price) for symbol, price in prices.items()])
+        return round_id
+
+    def block(self, round_id, symbol, *, slot='steady', reason='ai_blocked', reached_threshold=1):
+        score = 100 if reached_threshold else 40
+        self.db.execute('INSERT INTO decision VALUES (?,?,?,?,?,?,?,?)',
+                        (round_id, slot, symbol, score, 100, 'hold', reason, reached_threshold))
+
+    @staticmethod
+    def summary(*moves):
+        return evolution.summarize_veto_calibration({'forward_bps': move} for move in moves)
+
+    def test_posture_uses_both_excess_counts_and_mean_with_a_five_case_floor(self):
+        for moves, expected in (
+            ((200, 200, 200, -50, -50), 'too_strict'),
+            ((-200, -200, -200, 175, 175), 'effective'),
+            ((150, 150, 150, -50, -50), 'balanced'),
+            ((-50, -50, -50, 150, 150), 'balanced'),
+            ((300, 300, 0, -50, -50), 'balanced'),
+            ((500, 500, 500, 500, None), 'insufficient_data'),
+        ):
+            with self.subTest(moves=moves):
+                self.assertEqual(self.summary(*moves)['suggested_veto_posture'], expected)
+        neutral = self.summary(-49.9, 0, 149.9)
+        self.assertEqual(neutral['veto_neutral_count'], 3)
+        self.assertIsNone(neutral['veto_precision_bps'])
+        self.assertIsNone(self.summary(None)['veto_avg_forward_bps'])
+        self.assertEqual(self.summary(-50, -50, 150)['veto_precision_bps'], 6667)
+
+    def test_review_uses_first_veto_across_slots_and_only_real_later_closes(self):
+        opening = self.round(self.friday, '100000', {'A': 10000, 'B': 10000, 'C': 10000, 'OTHER': 1000})
+        later = self.round(self.friday, '110000', {'A': 11000, 'D': 12000, 'E': 2000})
+        self.block(later, 'A')  # decision insertion order is not round order
+        for symbol in 'ABCD':
+            self.block(opening, symbol)
+        self.block(opening, 'A', slot='aggressive')
+        self.block(opening, 'OTHER', reason='bull_trap_divergence')
+        self.block(later, 'D')  # no price at the first veto; cannot use the second
+        self.block(later, 'E')
+        close = self.round(self.friday, '150000', {'A': 9950, 'B': 10150, 'C': 10080,
+                                                   'D': 13000, 'AT_CLOSE': 11000},
+                           stamp=self.friday + 'T07:00:00+00:00')
+        self.block(close, 'AT_CLOSE')
+        self.round(self.friday, '150100', {'A': 8000, 'E': 1900}, stamp=self.friday + 'T14:54:59+08:00')
+
+        result = evolution.review(evolution.collect(self.db, self.friday), [], model_on=False)
+        calibration = result['veto_calibration']
+        self.assertEqual({key: value for key, value in calibration.items() if key != 'cases'},
+                         self.summary(-50, 150, 80))
+        self.assertEqual((calibration['measured_count'], calibration['veto_saved_count'],
+                          calibration['veto_missed_gain_count'], calibration['veto_neutral_count']), (3, 1, 1, 1))
+        self.assertEqual(calibration['veto_precision_bps'], 5000)
+        self.assertEqual(calibration['veto_avg_forward_bps'], 60)
+        cases = {case['symbol']: case for case in calibration['cases']}
+        self.assertEqual(set(cases), {'A', 'B', 'C', 'D', 'AT_CLOSE', 'E'})
+        self.assertEqual((cases['A']['blocked_round_id'], cases['A']['blocked_price_cents']), (opening, 10000))
+        self.assertEqual([cases[s]['outcome'] for s in 'ABC'], ['saved', 'missed_gain', 'neutral'])
+        self.assertIsNone(cases['D']['blocked_price_cents'])
+        self.assertTrue(all(cases[s]['forward_bps'] is None for s in ('D', 'E', 'AT_CLOSE')))
+        self.assertIn('opportunities', result['evidence'])
+
+    def test_live_review_measures_the_1457_close_without_using_earlier_quotes(self):
+        before_window = self.round(self.friday, '145459', {'A': 1000, 'NO_CLOSE': 1000})
+        self.block(before_window, 'A')
+        self.block(before_window, 'NO_CLOSE')
+        cutoff = self.round(self.friday, '145500', {'A': 1010, 'LATE_BLOCK': 1000})
+        self.block(cutoff, 'LATE_BLOCK')
+        self.round(self.friday, '145700', {'A': 1040, 'LATE_BLOCK': 1100})
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            result = evolution.collect(self.db, self.friday, root=root,
+                                       history=root / 'history-closes.json', holidays=set())
+
+        calibration = result['veto_calibration']
+        self.assertEqual(calibration['measured_count'], 1)
+        cases = {case['symbol']: case for case in calibration['cases']}
+        self.assertEqual((cases['A']['forward_day'], cases['A']['forward_price_cents']),
+                         (self.friday, 1040))
+        self.assertIsNone(cases['NO_CLOSE']['forward_price_cents'])
+        self.assertIsNone(cases['LATE_BLOCK']['forward_price_cents'])
+
+    def test_archived_close_takes_precedence_over_the_late_round_fallback(self):
+        opening = self.round(self.friday, '100000', {'A': 1000, 'B': 1000})
+        self.block(opening, 'A')
+        self.block(opening, 'B')
+        self.round(self.friday, '145700', {'A': 960})
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            initial = evolution.collect(self.db, self.friday, root=root, holidays=set())
+            self.assertEqual(initial['veto_calibration']['measured_count'], 1)
+            evolution.write_json(root / evolution.live_ai.VETO_TRACK_RECORD_NAME, initial['track_record'])
+
+            archive = root / 'rounds' / f'{self.friday}.jsonl.gz'
+            archive.parent.mkdir()
+            with gzip.open(archive, 'wt', encoding='utf-8') as stream:
+                for hour, symbol, price in (('14:57', 'B', 980), ('14:55', 'B', 950),
+                                            ('15:00', 'A', 1040)):
+                    stream.write(json.dumps({'quote_time': f'{self.friday}T{hour}:00+08:00',
+                                             'quotes': [{'symbol': symbol, 'price_cents': price}]}) + '\n')
+            refreshed = evolution.collect(self.db, self.friday, root=root, holidays=set())
+
+        self.assertEqual({case['symbol']: case['forward_price_cents']
+                          for case in refreshed['veto_calibration']['cases']}, {'A': 1040, 'B': 980})
+
+    def test_vetoes_below_the_buy_threshold_do_not_count_even_if_the_stock_rises(self):
+        opening = self.round(self.friday, '100000', {'A': 1000, 'B': 1000})
+        self.block(opening, 'A', reached_threshold=0)
+        self.block(opening, 'B')
+        self.round(self.friday, '150000', {'A': 1200, 'B': 980})
+
+        calibration = evolution.collect(self.db, self.friday, holidays=set())['veto_calibration']
+
+        self.assertEqual([case['symbol'] for case in calibration['cases']], ['B'])
+        self.assertEqual(calibration['measured_count'], 1)
+        self.assertEqual(calibration['veto_missed_gain_count'], 0)
+
+    def test_retrospective_review_uses_next_session_not_next_available_symbol(self):
+        friday = self.round(self.friday, '100000', {'A': 1000, 'B': 1000})
+        self.block(friday, 'A')
+        self.block(friday, 'B')
+        self.round(self.friday, '150000', {'A': 990, 'B': 990})
+        self.round(self.monday, '150000', {'A': 1020})
+        self.round(self.tuesday, '150000', {'B': 1100})
+        cases = evolution.collect(self.db, self.friday)['veto_calibration']['cases']
+        self.assertEqual([(case['symbol'], case['forward_day'], case['forward_bps']) for case in cases],
+                         [('A', self.monday, 200), ('B', self.friday, -100)])
+
+    def test_daily_rollup_refreshes_horizons_and_only_sends_summary_to_next_day(self):
+        with TemporaryDirectory(dir=Path(__file__).resolve().parent) as directory:
+            root = Path(directory)
+            history = root / 'history-closes.json'
+            record_path = root / evolution.live_ai.VETO_TRACK_RECORD_NAME
+            friday = self.round(self.friday, '100000', {'A': 1000, 'B': 1000})
+            for symbol in 'AB':
+                self.block(friday, symbol)
+            self.round(self.friday, '150000', {'A': 990, 'B': 990})
+            monday = self.round(self.monday, '100000', {'A': 1000})
+            self.block(monday, 'A')
+            self.round(self.monday, '145800', {'A': 700})
+            self.round(self.tuesday, '150000', {'OTHER': 1000})
+            self.db.executemany('INSERT INTO evolution VALUES (?,0)',
+                                [(self.friday,), (self.monday,), (self.tuesday,)])
+            # A retained round archive can have the closing print even when
+            # the live quote snapshot no longer supplies it.
+            archive = root / 'rounds' / f'{self.monday}.jsonl.gz'
+            archive.parent.mkdir()
+            with gzip.open(archive, 'wt', encoding='utf-8') as handle:
+                handle.write(json.dumps({'quote_time': self.monday + 'T15:00:00+08:00',
+                                         'quotes': [{'symbol': 'B', 'price_cents': 1025}]}) + '\n')
+            evolution.write_json(history, {'through_day': self.monday, 'days': 2,
+                                           'per_symbol': {'A': [1400, 1020]}})
+
+            friday_review = evolution.daily(self.db, root, self.friday, history, model_on=False)
+            self.assertEqual(friday_review['veto_calibration']['veto_saved_count'], 2)
+            self.assertEqual(friday_review['veto_calibration']['veto_avg_forward_bps'], -100)
+            monday_review = evolution.daily(self.db, root, self.monday, history, model_on=False)
+            self.assertEqual(monday_review['veto_calibration']['veto_avg_forward_bps'], 200)
+            self.assertEqual(json.loads((root / 'reviews' / f'{self.monday}.json').read_text(encoding='utf-8')),
+                             monday_review)
+            expected = self.summary(200, 250, 200)
+            self.assertEqual(json.loads(record_path.read_text(encoding='utf-8'))['veto_calibration'], expected)
+
+            card = {'by_regime': {}}
+            with patch.dict(os.environ, {'ASTOCK_VETO_TRACK_RECORD': str(record_path)}):
+                same_day = {'quote_time': self.monday + 'T14:00:00+08:00'}
+                self.assertNotIn('own_track_record', evolution.live_ai.attach_track_record(same_day, card))
+                digest = evolution.live_ai.attach_track_record({'quote_time': self.tuesday + 'T01:30:00Z'}, card)
+                payload = json.loads(evolution.live_ai.digest_messages('test', digest)[1]['content'])
+                self.assertEqual(payload['stable']['own_track_record'], {**card, 'veto_calibration': expected})
+                self.assertEqual(card, {'by_regime': {}})
+
+            evolution.write_json(history, {'through_day': self.tuesday, 'days': 2, 'per_symbol': {}})
+            evolution.daily(self.db, root, self.tuesday, history, model_on=False)
+            self.assertEqual(json.loads(record_path.read_text(encoding='utf-8'))['veto_calibration'], expected)
+
+
 class BinaryLineageTests(unittest.TestCase):
     """A build change normally ends a trial's sample. A declared continuation
     is the one exception, and every rejection path is pinned here.
@@ -435,6 +645,21 @@ class CloseReviewTests(unittest.TestCase):
         self.assertEqual(verdict['forward_days'], 5)
         self.assertEqual(verdict['required_days'], evolution.MIN_EFFECTIVE_DAYS)
         self.assertLess(verdict['required_days'], 139)
+
+    def test_required_days_is_frozen_after_five_effective_days(self):
+        start = date(2026, 1, 1)
+        days = [{'day': (start + timedelta(days=i)).isoformat(),
+                 'return_bps': [10, 10 + delta], 'covered_buckets': 80}
+                for i, delta in enumerate([5, -4, 6, -5, 4, 500], start=1)]
+        replay = {'formed_on': start.isoformat(), 'policy': {'kind': 'weak_entry_pause'},
+                  'fill_timing': 'next_executable_snapshot', 'days': days[:5]}
+        first = evolution.evaluate(replay, expected_bps=25, pilot_stdev_bps=100)
+        sixth = evolution.evaluate({**replay, 'days': days}, expected_bps=25, pilot_stdev_bps=100)
+
+        self.assertEqual((first['forward_days'], sixth['forward_days']), (5, 6))
+        self.assertEqual(first['required_days'], evolution.MIN_EFFECTIVE_DAYS)
+        self.assertEqual(sixth['required_days'], first['required_days'])
+        self.assertNotEqual(sixth['mean_paired_bps'], first['mean_paired_bps'])
 
     def test_a_noisier_tape_never_lowers_the_bar(self):
         """Calibration may only shrink the horizon, never inflate the evidence.

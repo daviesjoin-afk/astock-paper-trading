@@ -496,6 +496,12 @@ fn clamp_inner(round_id: &str, advice: Option<Advice>) -> AiApplication {
             .target_weight_bps
             .or_else(|| item.weight_bps.filter(|weight| *weight > 0))
             .map(|w| w.clamp(0, 10_000));
+        // Keep the suggestion for audit, but an ignored side must be inert.
+        let (score_delta, weight_bps, target_weight_bps) = if side == "ignore" {
+            (0, 0, None)
+        } else {
+            (score_delta, weight_bps, target_weight_bps)
+        };
         let reason_text = item
             .reason
             .as_deref()
@@ -647,8 +653,9 @@ fn truncate_chars(value: &str, max: usize) -> String {
 fn normalize_side(side: &str, notes: &mut Vec<String>, symbol: &str) -> String {
     let normalized = side.trim().to_ascii_lowercase();
     match normalized.as_str() {
-        "buy" | "sell" | "block" | "avoid" => normalized,
-        "" | "ignore" | "hold" => "ignore".into(),
+        // A declared hold can adjust the score without forcing a direction.
+        "buy" | "sell" | "block" | "avoid" | "hold" => normalized,
+        "" | "ignore" => "ignore".into(),
         other => {
             notes.push(format!("suggestion_side:{symbol}:{other}->ignore"));
             "ignore".into()
@@ -671,19 +678,26 @@ fn checked_bps(numerator: i128, denominator: i128) -> Option<i64> {
         .map(|value| value.clamp(-MAX_FACTOR_BPS, MAX_FACTOR_BPS))
 }
 
-fn vwap_distance_bps(quote: &Quote) -> Option<i64> {
+/// Validated (traded amount in cents, shares traded) for the implied VWAP.
+pub(super) fn vwap_inputs(quote: &Quote) -> Option<(i128, i128)> {
     if !quote.has_live_price()
         || quote.volume_recovery_bps.is_some_and(|bps| !(0..=VWAP_MAX_RECOVERY_BPS).contains(&bps))
     {
         return None;
     }
     let amount = i128::from(quote.amount()?);
-    let notional_at_last_price = i128::from(quote.price_cents) * i128::from(quote.volume()?);
+    let shares = i128::from(quote.volume()?);
+    let notional_at_last_price = i128::from(quote.price_cents) * shares;
     if notional_at_last_price > amount * 5 || amount > notional_at_last_price * 5 {
         return None;
     }
+    Some((amount, shares))
+}
+
+fn vwap_distance_bps(quote: &Quote) -> Option<i64> {
+    let (amount, shares) = vwap_inputs(quote)?;
     // Keep the fractional cent in amount / shares until the final bps rounding.
-    checked_bps(notional_at_last_price - amount, amount)
+    checked_bps(i128::from(quote.price_cents) * shares - amount, amount)
 }
 
 /// Classify the observed price/volume pattern, not actual institutional flow.
@@ -990,6 +1004,70 @@ pub fn is_st_or_delisting_name(name: Option<&str>) -> bool {
     })
 }
 
+/// Round-wide buy halt, evaluated on the current snapshot and pre-trade books.
+pub(super) fn buy_halt_reason(
+    quotes: &BTreeMap<&str, &Quote>,
+    books: &[SlotBook; 2],
+) -> Option<&'static str> {
+    let scale = i128::from(BPS);
+    let (mut total_valid, mut up_count, mut high_surge_count, mut surge_fade_count) = (0, 0, 0, 0);
+    for quote in quotes.values() {
+        let Some(high) = quote.high().map(i128::from) else {
+            continue;
+        };
+        if !quote.has_live_price() || quote.prev_close_cents <= 0 {
+            continue;
+        }
+        let price = i128::from(quote.price_cents);
+        let prev_close = i128::from(quote.prev_close_cents);
+        total_valid += 1;
+        up_count += i64::from(price > prev_close);
+        if (high - prev_close) * scale >= 600 * prev_close {
+            high_surge_count += 1;
+            if (high - price) * scale >= 200 * high {
+                surge_fade_count += 1;
+            }
+        }
+    }
+    let market_halt = if total_valid >= 20 && high_surge_count >= 10 {
+        let up_ratio_bps = up_count * BPS / total_valid;
+        let surge_fade_rate_bps = surge_fade_count * BPS / high_surge_count;
+        surge_fade_rate_bps >= 6_500 && up_ratio_bps <= 3_500
+    } else {
+        false
+    };
+
+    let (mut held_with_quote, mut dropping_held) = (0, 0);
+    for position in books.iter().flat_map(|book| &book.positions) {
+        if position.quantity <= 0 {
+            continue;
+        }
+        let Some(quote) = quotes.get(position.symbol.as_str()) else {
+            continue;
+        };
+        if !quote.has_live_price() || quote.prev_close_cents <= 0 {
+            continue;
+        }
+        held_with_quote += 1;
+        let price = i128::from(quote.price_cents);
+        let prev_close = i128::from(quote.prev_close_cents);
+        let avg_cost = i128::from(position.avg_cost_cents);
+        if (price - prev_close) * scale <= -200 * prev_close
+            || (avg_cost > 0 && (price - avg_cost) * scale <= -200 * avg_cost)
+        {
+            dropping_held += 1;
+        }
+    }
+    // The audit has one blocked_reason; prefer the market halt when both fire.
+    if market_halt {
+        Some("market_surge_fade_halt")
+    } else if held_with_quote >= 2 && dropping_held * 2 >= held_with_quote {
+        Some("portfolio_stampede_halt")
+    } else {
+        None
+    }
+}
+
 /// All candidate signals for one round, ordered by symbol then slot. Held
 /// symbols without a live quote are explicit no-quote decisions, not zeros
 /// silently treated as tradable.
@@ -999,23 +1077,24 @@ pub fn score_candidates(
     books: &[SlotBook; 2],
     advice: &AiApplication,
 ) -> Vec<DecisionSignal> {
-    score_candidates_for_research(round_id, quotes, books, advice, 0, false)
+    let quote_by_symbol = quotes
+        .iter()
+        .map(|quote| (quote.symbol.as_str(), quote))
+        .collect();
+    let buy_halt = buy_halt_reason(&quote_by_symbol, books);
+    score_candidates_for_research(round_id, &quote_by_symbol, books, advice, 0, false, buy_halt)
 }
 
 pub(super) fn score_candidates_for_research(
     round_id: &str,
-    quotes: &[Quote],
+    quote_by_symbol: &BTreeMap<&str, &Quote>,
     books: &[SlotBook; 2],
     advice: &AiApplication,
     new_entry_delta: i64,
     pause_new_entries: bool,
+    buy_halt: Option<&str>,
 ) -> Vec<DecisionSignal> {
-    let mut symbols = BTreeSet::new();
-    let mut quote_by_symbol = BTreeMap::new();
-    for quote in quotes {
-        symbols.insert(quote.symbol.clone());
-        quote_by_symbol.insert(quote.symbol.as_str(), quote);
-    }
+    let mut symbols: BTreeSet<_> = quote_by_symbol.keys().map(|symbol| symbol.to_string()).collect();
     for book in books {
         for position in &book.positions {
             if position.quantity > 0 {
@@ -1036,6 +1115,16 @@ pub(super) fn score_candidates_for_research(
 
     for symbol in symbols {
         let quote = quote_by_symbol.get(symbol.as_str()).copied();
+        // The score may penalize proximity to either limit. The chase gates
+        // only measure the room left before the upper limit.
+        let limit_up_distance_bps = quote
+            .filter(|q| q.has_live_price() && q.prev_close_cents > 0)
+            .and_then(|q| {
+                checked_bps(
+                    (i128::from(q.effective_limit_up()) - i128::from(q.price_cents)).max(0),
+                    i128::from(q.prev_close_cents),
+                )
+            });
         for slot in Slot::ALL {
             let book = books
                 .iter()
@@ -1075,7 +1164,13 @@ pub(super) fn score_candidates_for_research(
                     )
                     .unwrap_or(0);
                     let (stop_loss, take_profit) = slot.exit_bands();
-                    if pnl_bps <= stop_loss || pnl_bps >= take_profit {
+                    // Keep one-price boards and stocks back at their published
+                    // ceiling out of hard take-profit, but not out of stop-loss.
+                    let sealed_limit_up = !quote.can_buy()
+                        || quote
+                            .limit_up_cents
+                            .is_some_and(|limit| limit > 0 && quote.price_cents >= limit);
+                    if pnl_bps <= stop_loss || (pnl_bps >= take_profit && !sealed_limit_up) {
                         risk_exit = true;
                         notes.push("stop_or_take_profit".into());
                     }
@@ -1125,12 +1220,15 @@ pub(super) fn score_candidates_for_research(
             let matched_suggestion = advice
                 .active_suggestions()
                 .iter()
-                .find(|item| item.symbol == symbol && item.side != "ignore" && item.matches_slot(slot));
+                .find(|item| {
+                    item.symbol == symbol
+                        && matches!(item.side.as_str(), "buy" | "sell" | "block" | "avoid")
+                        && item.matches_slot(slot)
+                });
             let suggestion_side = matched_suggestion.map(|item| item.side.as_str());
             let mom_prev = evaluated.factors.momentum_prev_close_bps.unwrap_or(0);
             let mom_open = evaluated.factors.momentum_open_bps.unwrap_or(0);
             let upper_wick = evaluated.factors.kbar_upper_wick_bps.unwrap_or(0);
-            let limit_dist = evaluated.factors.limit_distance_bps.unwrap_or(1_000);
             let vwap_distance_bps = evaluated.factors.vwap_distance_bps;
             if let Some(vwap_bps) = vwap_distance_bps
                 && vwap_bps <= -150
@@ -1139,7 +1237,9 @@ pub(super) fn score_candidates_for_research(
                 notes.push("vwap_breakdown_trap".into());
             }
             let chase_or_bull_trap = (mom_prev >= 650 && (mom_open <= -50 || upper_wick >= 150))
-                || (slot == Slot::Steady && mom_prev >= 600 && limit_dist <= 180)
+                || (slot == Slot::Steady
+                    && mom_prev >= 600
+                    && limit_up_distance_bps.is_some_and(|distance| distance <= 180))
                 || (mom_prev >= 350 && vwap_distance_bps.is_some_and(|v| v <= -180) && mom_open <= -50);
             if ai_active {
                 // The model sometimes names a symbol it only read in the market
@@ -1158,6 +1258,9 @@ pub(super) fn score_candidates_for_research(
                 {
                     if risk_exit {
                         notes.push("ai_buy_ignored_risk_exit".into());
+                    } else if buy_halt.is_some() && side == "sell" {
+                        // A blocked AI add-on must not erase a rule-driven exit.
+                        notes.push("ai_buy_ignored_score_exit".into());
                     } else if chase_or_bull_trap {
                         notes.push("ai_chase_guarded".into());
                     } else {
@@ -1186,7 +1289,9 @@ pub(super) fn score_candidates_for_research(
                     .map(|error| format!("invalid_quote:{error}")),
             };
             if blocked_reason.is_none() {
-                if held.is_some() && quote.is_some_and(|item| !item.can_sell()) {
+                if let Some(reason) = buy_halt.filter(|_| side == "buy") {
+                    blocked_reason = Some(reason.into());
+                } else if held.is_some() && quote.is_some_and(|item| !item.can_sell()) {
                     blocked_reason = Some("limit_down_sealed".into());
                 } else if held.is_none() && quote.is_some_and(|item| !item.can_buy()) {
                     blocked_reason = Some("limit_up_sealed".into());
@@ -1208,7 +1313,8 @@ pub(super) fn score_candidates_for_research(
                     blocked_reason = Some("entry_chase_gain".into());
                 } else if held.is_none()
                     && side == "buy"
-                    && limit_dist <= ENTRY_CHASE_LIMIT_DISTANCE_BPS
+                    && limit_up_distance_bps
+                        .is_some_and(|distance| distance <= ENTRY_CHASE_LIMIT_DISTANCE_BPS)
                 {
                     // Parked near the ceiling: a few percent of upside before the
                     // name can no longer be bought, a full limit-down of downside.

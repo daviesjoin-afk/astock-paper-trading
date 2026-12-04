@@ -23,7 +23,7 @@ from tempfile import NamedTemporaryFile
 from time import monotonic, sleep
 import traceback
 from zoneinfo import ZoneInfo
-from typing import Any
+from typing import Any, Iterable
 
 import live_ai
 import live_quote_feed as feed
@@ -183,7 +183,194 @@ def opportunity_observations(db: sqlite3.Connection, day: str, closing_id: str) 
             'executable_returns': False, 'buckets': buckets}
 
 
-def collect(db: sqlite3.Connection, day: str) -> dict:
+VETO_WINDOW_SESSIONS = 10
+SESSION_CLOSE = time(15, 0)
+VETO_CLOSE_FALLBACK_START = time(14, 55)
+
+
+def _veto_outcome(forward_bps: float) -> str:
+    if forward_bps <= -50:
+        return 'saved'
+    if forward_bps >= 150:
+        return 'missed_gain'
+    return 'neutral'
+
+
+def summarize_veto_calibration(cases: Iterable[dict]) -> dict:
+    moves = [case['forward_bps'] for case in cases if case['forward_bps'] is not None]
+    counts = Counter(map(_veto_outcome, moves))
+    saved, missed = counts['saved'], counts['missed_gain']
+    average = mean(moves) if moves else None
+    posture = 'insufficient_data'
+    if len(moves) >= 5:
+        if missed > saved and average >= 100:
+            posture = 'too_strict'
+        elif saved > missed and average <= -50:
+            posture = 'effective'
+        else:
+            posture = 'balanced'
+    return {'measured_count': len(moves), 'veto_saved_count': saved,
+            'veto_missed_gain_count': missed, 'veto_neutral_count': counts['neutral'],
+            'veto_precision_bps': round(saved * 10_000 / (saved + missed)) if saved + missed else None,
+            'veto_avg_forward_bps': average, 'suggested_veto_posture': posture}
+
+
+def _veto_json(path: Path | None) -> dict:
+    if path is not None:
+        try:
+            value = json.loads(path.read_text(encoding='utf-8'))
+            if isinstance(value, dict):
+                return value
+        except (OSError, ValueError):
+            pass
+    return {}
+
+
+def _session_time(stamp: Any, day: str) -> time | None:
+    parsed = feed.source_datetime(stamp)
+    if parsed is not None:
+        local = parsed.astimezone(feed.SHANGHAI)
+        if local.date().isoformat() == day:
+            return local.time()
+    return None
+
+
+def _veto_closing_prices(db: sqlite3.Connection, day: str, wanted: set[str],
+                         prices: dict[str, int], archive: Path | None) -> dict[str, int]:
+    """Use the latest late-round mark only for symbols lacking a confirmed close."""
+    late: dict[str, tuple[time, int]] = {}
+
+    def remember(symbol: str, price: Any, observed_at: time) -> None:
+        if symbol not in wanted or symbol in prices or type(price) is not int or price <= 0:
+            return
+        if observed_at >= SESSION_CLOSE:
+            prices[symbol] = price
+        elif symbol not in late or late[symbol][0] < observed_at:
+            late[symbol] = (observed_at, price)
+
+    for round_id, stamp in db.execute('SELECT round_id,finished_at FROM round '
+                                     'WHERE round_id>=? AND round_id<? ORDER BY round_id DESC',
+                                     round_id_bounds(day)):
+        if wanted <= prices.keys():
+            break
+        observed_at = _session_time(stamp, day)
+        if observed_at is not None and observed_at >= VETO_CLOSE_FALLBACK_START:
+            for symbol, price in db.execute('SELECT symbol,price_cents FROM quote_snapshot '
+                                           'WHERE round_id=? AND price_cents>0', (round_id,)):
+                remember(symbol, price, observed_at)
+    if archive is not None and not wanted <= prices.keys():
+        try:
+            with gzip.open(archive, 'rt', encoding='utf-8') as stream:
+                for line in stream:
+                    row = json.loads(line)
+                    if not isinstance(row, dict):
+                        continue
+                    observed_at = _session_time(row.get('quote_time'), day)
+                    if observed_at is None or observed_at < VETO_CLOSE_FALLBACK_START:
+                        continue
+                    for quote in row.get('quotes') or []:
+                        if isinstance(quote, dict) and isinstance((symbol := quote.get('symbol')), str):
+                            remember(symbol, quote.get('price_cents'), observed_at)
+                    if wanted <= prices.keys():
+                        break
+        except (OSError, EOFError, ValueError, TypeError):
+            pass  # unavailable archive: do not substitute a midday quote
+    return {**{symbol: price for symbol, (_, price) in late.items()}, **prices}
+
+
+def _next_veto_session(day: str, holidays: set[str]) -> str:
+    cursor = date.fromisoformat(day) + timedelta(days=1)
+    while cursor.weekday() >= 5 or cursor.isoformat() in holidays:
+        cursor += timedelta(days=1)
+    return cursor.isoformat()
+
+
+def _calibrate_vetoes(db: sqlite3.Connection, day: str, *, history: Path | None,
+                      root: Path | None, holidays: set[str] | None) -> tuple[dict, dict | None]:
+    days = [day]
+    if root is not None:
+        days = sorted(row[0] for row in db.execute(
+            'SELECT DISTINCT substr(round_id,1,10) AS session FROM round '
+            'WHERE round_id<? ORDER BY session DESC LIMIT ?', (round_id_bounds(day)[1], VETO_WINDOW_SESSIONS)))
+    if holidays is None:
+        holidays = feed._exchange_holidays()
+    next_days = {session: _next_veto_session(session, holidays) for session in days}
+    # The scheduled review is point-in-time; a standalone historical review may
+    # use the next session when it has actually closed.
+    cutoff = day if root is not None else next_days[day]
+    blocked = db.execute('''
+        WITH first_blocks AS (
+            SELECT symbol, MIN(round_id) AS round_id FROM decision
+            WHERE blocked_reason='ai_blocked' AND reached_threshold=1 AND round_id>=? AND round_id<?
+            GROUP BY substr(round_id,1,10), symbol
+        )
+        SELECT b.round_id,b.symbol,q.price_cents,r.finished_at
+        FROM first_blocks b JOIN round r ON r.round_id=b.round_id
+        LEFT JOIN quote_snapshot q ON q.round_id=b.round_id AND q.symbol=b.symbol
+        ORDER BY b.round_id,b.symbol
+    ''', round_id_bounds(days[0], day)).fetchall()
+    needed: dict[str, set[str]] = defaultdict(set)
+    for round_id, symbol, price, stamp in blocked:
+        if type(price) is int and price > 0:
+            session = round_id[:10]
+            if next_days[session] <= cutoff:
+                needed[next_days[session]].add(symbol)
+            observed_at = _session_time(stamp, session)
+            if observed_at is not None and observed_at < VETO_CLOSE_FALLBACK_START:
+                needed[session].add(symbol)
+
+    path = root / live_ai.VETO_TRACK_RECORD_NAME if root is not None else None
+    prior = _veto_json(path)
+    cached = prior.get('close_prices_cents') or {}
+    historical = _veto_json(history) if needed and history is not None and history.suffix.lower() == '.json' else {}
+    through_day = historical.get('through_day')
+    series = historical.get('per_symbol')
+    closes, marks = {}, {}
+    for session, symbols in sorted(needed.items()):
+        known = cached.get(session) if isinstance(cached, dict) else None
+        prices = {symbol: price for symbol in symbols if isinstance(known, dict)
+                  and type(price := known.get(symbol)) is int and price > 0}
+        if session == through_day and isinstance(series, dict):
+            # Compact history has no date axis, so only its last price has a
+            # provable date. Carry these dated prices when the file rolls on.
+            for symbol in symbols:
+                values = series.get(symbol)
+                if isinstance(values, list) and values and type(values[-1]) is int and values[-1] > 0:
+                    prices[symbol] = values[-1]
+        marks[session] = _veto_closing_prices(
+            db, session, symbols, prices,
+            root / 'rounds' / f'{session}.jsonl.gz' if root is not None else None)
+        # Cache only confirmed closes so a later print can replace a late-round mark.
+        closes[session] = prices
+
+    cases = []
+    for round_id, symbol, price, stamp in blocked:
+        session = round_id[:10]
+        forward_day = next_days[session]
+        forward_price = marks.get(forward_day, {}).get(symbol)
+        observed_at = _session_time(stamp, session)
+        if forward_price is None and observed_at is not None and observed_at < VETO_CLOSE_FALLBACK_START:
+            forward_day = session
+            forward_price = marks.get(session, {}).get(symbol)
+        move = ((forward_price - price) * 10_000 / price
+                if forward_price is not None and type(price) is int and price > 0 else None)
+        cases.append({'day': session, 'symbol': symbol, 'blocked_round_id': round_id,
+                      'blocked_price_cents': price, 'forward_day': forward_day if move is not None else None,
+                      'forward_price_cents': forward_price if move is not None else None,
+                      'forward_bps': move, 'outcome': _veto_outcome(move) if move is not None else None})
+
+    today = [case for case in cases if case['day'] == day]
+    # Do not replace a newer record when replaying a historical daily run.
+    prior_day = prior.get('as_of_day')
+    track_record = None
+    if path is not None and (not isinstance(prior_day, str) or prior_day <= day):
+        track_record = {'as_of_day': day, 'veto_calibration': summarize_veto_calibration(cases),
+                        'close_prices_cents': closes}
+    return {**summarize_veto_calibration(today), 'cases': today}, track_record
+
+
+def collect(db: sqlite3.Connection, day: str, *, history: Path | None = None,
+            root: Path | None = None, holidays: set[str] | None = None) -> dict:
     start, end = round_id_bounds(day)
     rows = db.execute("SELECT round_id,regime,quote_count,trade_count FROM round "
                       "WHERE round_id>=? AND round_id<? ORDER BY rowid",
@@ -209,11 +396,14 @@ def collect(db: sqlite3.Connection, day: str) -> dict:
             compared += audit['compared']
             changed += audit['side_changed']
             baseline_fills.update(f"{f['side']}:{f['without_ai']}" for f in audit['fills'])
+    veto_calibration, track_record = _calibrate_vetoes(db, day, history=history, root=root, holidays=holidays)
     return {'day': day, 'rounds': len(rows), 'pnl': attribution(previous, latest, fills),
             'regime': dict(Counter(row['regime'] for row in rows)),
             'fills': fills, 'signal_comparison': {'rounds': ai_rounds, 'compared': compared,
                                                    'changed': changed, 'fills': dict(baseline_fills)},
-            'opportunities': opportunity_observations(db, day, rows[-1]['round_id'])}
+            'opportunities': opportunity_observations(db, day, rows[-1]['round_id']),
+            'veto_calibration': veto_calibration,
+            **({'track_record': track_record} if track_record is not None else {})}
 
 
 def validate_policy(policy: dict) -> dict:
@@ -260,13 +450,19 @@ def validated_review(reply: dict, sources: set[str], formation_day: str) -> dict
 
 
 def review(evidence: dict, previous: list[dict], *, model_on: bool) -> dict:
-    output = {'schema_version': 1, 'evidence': evidence,
+    calibration = evidence.get('veto_calibration')
+    output = {'schema_version': 1, 'evidence': {key: value for key, value in evidence.items()
+                                              if key != 'veto_calibration'},
               'prior_feedback': previous, 'model_review_status': 'not_requested'}
+    if calibration is not None:
+        output['veto_calibration'] = calibration
     if not model_on:
         return output
     sources = {'pnl', 'fills', 'opportunities', 'regime'} | ({'previous'} if previous else set())
     summaries = {**evidence, 'allowed_evidence_ids': sorted(sources),
                  'pnl': {**evidence['pnl'], 'positions': evidence['pnl']['positions'][:8]}}
+    if calibration is not None:
+        summaries['veto_calibration'] = {key: value for key, value in calibration.items() if key != 'cases'}
     if previous:
         summaries['previous'] = previous
     telemetry = io.StringIO()
@@ -484,7 +680,8 @@ def evaluate(replay: dict, *, expected_bps: float, pilot_stdev_bps: float) -> di
     # then frozen: it depends on the first `MIN_CALIBRATION_DAYS` differences
     # only, never on the later ones being counted, so the sample cannot shrink
     # its own bar as it grows.
-    spread = calibrated_spread(pilot_stdev_bps, paired) or pilot_stdev_bps
+    spread = (calibrated_spread(pilot_stdev_bps, paired[:MIN_CALIBRATION_DAYS])
+              or pilot_stdev_bps)
     # The 21 floor is not a planning choice: 2.10 above is the t critical value
     # *at 20 or more degrees of freedom*. Below that the multiplier understates
     # the tail, so the accuracy bound the formula promises would not hold. It
@@ -1545,7 +1742,8 @@ def daily(db: sqlite3.Connection, root: Path, day: str, history: Path, *, model_
           pilot_stdev_bps: float = 100,
           replay_executable: Path | None = None,
           trial_timeout_secs: float = 1800,
-          trial_budget_secs: float = 2700) -> dict:
+          trial_budget_secs: float = 2700,
+          holidays: set[str] | None = None) -> dict:
     """Persist each session for later paired runs beyond live audit retention.
 
     ``replay_executable`` pins the build a trial is measured against. It is
@@ -1554,7 +1752,8 @@ def daily(db: sqlite3.Connection, root: Path, day: str, history: Path, *, model_
     """
     archive = root / 'rounds' / f'{day}.jsonl.gz'
     result = root / 'reviews' / f'{day}.json'
-    evidence = collect(db, day)
+    evidence = collect(db, day, history=history, root=root, holidays=holidays)
+    track_record = evidence.pop('track_record', None)
     proposals = db.execute('SELECT accepted FROM evolution WHERE day=?', (day,)).fetchall()
     if len(proposals) != 1 or proposals[0][0] != 0:
         raise ValueError('daily research requires a single persisted inactive close proposal')
@@ -1572,6 +1771,8 @@ def daily(db: sqlite3.Connection, root: Path, day: str, history: Path, *, model_
     # replay trials and model review, which can run for tens of minutes and
     # would otherwise keep the ledger pinned that whole time.
     db.commit()
+    if track_record is not None:
+        write_json(root / live_ai.VETO_TRACK_RECORD_NAME, track_record)
     if replay_command is not None:
         try:
             advance_trials(root, day, replay_command, expected_bps, pilot_stdev_bps,
@@ -1603,6 +1804,12 @@ def daily(db: sqlite3.Connection, root: Path, day: str, history: Path, *, model_
     if result.exists():
         prior = json.loads(result.read_text(encoding='utf-8'))
         if not model_on or prior['model_review_status'] == 'complete':
+            calibration = evidence.get('veto_calibration')
+            if calibration is not None and prior.get('veto_calibration') != calibration:
+                # A late official close may complete this diagnostic without
+                # reopening the frozen AI review or its trial candidates.
+                prior['veto_calibration'] = calibration
+                write_json(result, prior)
             return prior
     # Feed back bounded trial records observable at this close.
     feedback = []
@@ -1636,6 +1843,7 @@ def main(argv: list[str] | None = None) -> int:
     close.add_argument('--db', type=Path, required=True)
     close.add_argument('--day', type=date.fromisoformat, required=True)
     close.add_argument('--out', type=Path, required=True)
+    close.add_argument('--history', type=Path, help='optional history-closes.json for veto calibration')
     close.add_argument('--ai', action='store_true')
     close.add_argument('--feedback', type=Path, action='append', default=[])
     scheduled = sub.add_parser('daily')
@@ -1688,6 +1896,10 @@ def main(argv: list[str] | None = None) -> int:
             parser.error('daily research requires calendar coverage and price history')
         if any(item['start'] <= day <= item['end'] for item in calendar['holidays']):
             return 0
+        holidays = set()
+        for item in calendar['holidays']:
+            first, last = date.fromisoformat(item['start']), date.fromisoformat(item['end'])
+            holidays.update((first + timedelta(days=i)).isoformat() for i in range((last - first).days + 1))
         replay_command = replay_binary = None
         if args.kernel is not None:
             replay_binary = args.kernel.resolve()
@@ -1706,7 +1918,8 @@ def main(argv: list[str] | None = None) -> int:
                                    pilot_stdev_bps=args.pilot_stdev_bps,
                                    replay_executable=replay_binary,
                                    trial_timeout_secs=args.trial_timeout,
-                                   trial_budget_secs=args.trial_budget)
+                                   trial_budget_secs=args.trial_budget,
+                                   holidays=holidays)
         except EvolutionAlreadyRunning:
             print(json.dumps({'day': day, 'status': 'already_running'}))
             # The scheduled unit must not look successful when another run still
@@ -1715,6 +1928,9 @@ def main(argv: list[str] | None = None) -> int:
             # a real result if the retries also lose the race.
             return 75
         summary = {'day': day, 'model_review_status': result['model_review_status']}
+        if 'veto_calibration' in result:
+            summary['veto_calibration'] = {key: value for key, value in result['veto_calibration'].items()
+                                           if key != 'cases'}
         if 'model_failure' in result:
             summary['model_failure'] = result['model_failure']
         print(json.dumps(summary))
@@ -1725,7 +1941,10 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error('export requires ordered dates and an existing price history file')
             export(db, str(args.start), str(args.end), args.history, sys.stdout)
             return 0
-        evidence = collect(db, str(args.day))
+        if args.history is not None:
+            evidence = collect(db, str(args.day), history=args.history)
+        else:
+            evidence = collect(db, str(args.day))
     feedback = [json.loads(path.read_text(encoding='utf-8')) for path in args.feedback]
     result = review(evidence, feedback, model_on=args.ai)
     write_json(args.out, result)
